@@ -1,0 +1,739 @@
+pub mod ffmpeg;
+pub mod join;
+pub mod runner;
+pub mod settings;
+pub mod tools;
+pub mod trim;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::window::{Effect, EffectsBuilder};
+use tauri::{Manager, RunEvent, State, Theme};
+
+use ffmpeg::{
+    detect_ffmpeg, detect_losslesscut, install_ffmpeg_from_url, probe_media, save_ffmpeg_path,
+    unique_path, validate_candidate, validate_windows_stem, FfmpegInfo, ProbedMedia,
+    GYAN_ESSENTIALS_SHA256_URL, GYAN_ESSENTIALS_ZIP_URL,
+};
+use join::{extract_join_thumbnails, run_join_export, JoinThumbRequest};
+use runner::{run_convert_batch, ConvertJobInput, JobRunnerState};
+use settings::{load_settings, save_settings, PersistedAppSettings};
+use tools::{
+    run_audio_tool_export, run_compress_export, run_gif_export, save_frame_png, CoverInput,
+};
+use trim::{
+    build_lowres_proxy, run_trim_export, run_trim_segments_export, start_prepare_trim,
+    TempWorkspace, TrimPrepState, TrimSegmentInput,
+};
+
+struct InstallController {
+    cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+#[derive(Default)]
+struct WindowBoundsTracker {
+    width: Mutex<Option<u32>>,
+    height: Mutex<Option<u32>>,
+    maximized: AtomicBool,
+}
+
+impl WindowBoundsTracker {
+    fn init_from(&self, s: &PersistedAppSettings) {
+        if let Ok(mut w) = self.width.lock() {
+            *w = s.window_width;
+        }
+        if let Ok(mut h) = self.height.lock() {
+            *h = s.window_height;
+        }
+        self.maximized.store(s.window_maximized, Ordering::Relaxed);
+    }
+
+    fn apply_to(&self, s: &mut PersistedAppSettings) {
+        if let Ok(w) = self.width.lock() {
+            if w.is_some() {
+                s.window_width = *w;
+            }
+        }
+        if let Ok(h) = self.height.lock() {
+            if h.is_some() {
+                s.window_height = *h;
+            }
+        }
+        s.window_maximized = self.maximized.load(Ordering::Relaxed);
+    }
+
+    fn flush_to_disk(&self) {
+        let mut s = load_settings();
+        self.apply_to(&mut s);
+        let _ = save_settings(&s);
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartupPayload {
+    settings: PersistedAppSettings,
+    ffmpeg: Option<FfmpegInfo>,
+    lossless_cut_path: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeBatchResult {
+    probed: Vec<ProbedMedia>,
+    skipped: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolvedPathResult {
+    full_path: String,
+    final_stem: String,
+    collision_adjusted: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolvePathRequest {
+    folder: String,
+    stem: String,
+    ext: String,
+}
+
+#[tauri::command]
+fn startup_init_cmd() -> StartupPayload {
+    let ffmpeg = detect_ffmpeg(false);
+    let settings = load_settings();
+    let lossless_cut_path =
+        detect_losslesscut(ffmpeg.as_ref().map(|f| f.ffmpeg_path.as_str()));
+    StartupPayload {
+        settings,
+        ffmpeg,
+        lossless_cut_path,
+    }
+}
+
+#[tauri::command]
+fn save_settings_cmd(
+    mut settings: PersistedAppSettings,
+    bounds: State<'_, Arc<WindowBoundsTracker>>,
+) -> Result<(), String> {
+    bounds.apply_to(&mut settings);
+    save_settings(&settings)
+}
+
+#[tauri::command]
+fn detect_ffmpeg_cmd(ignore_saved: Option<bool>) -> StartupPayload {
+    let ffmpeg = detect_ffmpeg(ignore_saved.unwrap_or(false));
+    let settings = load_settings();
+    let lossless_cut_path =
+        detect_losslesscut(ffmpeg.as_ref().map(|f| f.ffmpeg_path.as_str()));
+    StartupPayload {
+        settings,
+        ffmpeg,
+        lossless_cut_path,
+    }
+}
+
+#[tauri::command]
+fn select_manual_ffmpeg_cmd(path: String) -> Result<StartupPayload, String> {
+    let info = validate_candidate(&PathBuf::from(&path), "Chosen manually").ok_or_else(|| {
+        "Selected file is not a valid ffmpeg.exe with a working ffprobe.exe in the same folder."
+            .to_string()
+    })?;
+    save_ffmpeg_path(&info.ffmpeg_path, &info.source)?;
+    let settings = load_settings();
+    let lossless_cut_path = detect_losslesscut(Some(&info.ffmpeg_path));
+    Ok(StartupPayload {
+        settings,
+        ffmpeg: Some(info),
+        lossless_cut_path,
+    })
+}
+
+#[tauri::command]
+async fn install_ffmpeg_cmd(
+    app: tauri::AppHandle,
+    ctrl: State<'_, InstallController>,
+) -> Result<StartupPayload, String> {
+    let flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = ctrl.cancel_flag.lock().map_err(|e| e.to_string())?;
+        if let Some(prev) = guard.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        *guard = Some(flag.clone());
+    }
+
+    let res = install_ffmpeg_from_url(
+        Some(&app),
+        GYAN_ESSENTIALS_ZIP_URL,
+        GYAN_ESSENTIALS_SHA256_URL,
+        None,
+        flag,
+    )
+    .await
+    .map_err(|e| e.to_string());
+
+    if let Ok(mut guard) = ctrl.cancel_flag.lock() {
+        *guard = None;
+    }
+
+    let info = res?;
+    let settings = load_settings();
+    let lossless_cut_path = detect_losslesscut(Some(&info.ffmpeg_path));
+    Ok(StartupPayload {
+        settings,
+        ffmpeg: Some(info),
+        lossless_cut_path,
+    })
+}
+
+#[tauri::command]
+fn cancel_ffmpeg_install_cmd(ctrl: State<'_, InstallController>) -> Result<(), String> {
+    let guard = ctrl.cancel_flag.lock().map_err(|e| e.to_string())?;
+    if let Some(flag) = guard.as_ref() {
+        flag.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn probe_files_cmd(ffprobe_path: String, paths: Vec<String>) -> ProbeBatchResult {
+    let fp = PathBuf::from(&ffprobe_path);
+    let mut probed = Vec::new();
+    let mut skipped = Vec::new();
+    for p in paths {
+        let path_obj = Path::new(&p);
+        if !path_obj.is_file() {
+            continue;
+        }
+        match probe_media(&fp, path_obj) {
+            Ok(info) => probed.push(info),
+            Err(err) => {
+                let name = path_obj
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or(p);
+                skipped.push(format!("Skipped {name}: {err}"));
+            }
+        }
+    }
+    ProbeBatchResult { probed, skipped }
+}
+
+#[tauri::command]
+fn resolve_output_paths_cmd(requests: Vec<ResolvePathRequest>) -> Vec<ResolvedPathResult> {
+    let mut taken = HashSet::new();
+    let mut results = Vec::with_capacity(requests.len());
+    for req in requests {
+        let folder = Path::new(&req.folder);
+        let stem = if req.stem.trim().is_empty() {
+            "output"
+        } else {
+            req.stem.trim()
+        };
+        let resolved = unique_path(folder, stem, &req.ext, &taken);
+        taken.insert(resolved.to_string_lossy().to_ascii_lowercase());
+        let final_stem = resolved
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| stem.to_string());
+        results.push(ResolvedPathResult {
+            full_path: resolved.to_string_lossy().into_owned(),
+            collision_adjusted: final_stem != stem,
+            final_stem,
+        });
+    }
+    results
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_convert_cmd(
+    app: tauri::AppHandle,
+    runner: State<'_, Arc<JobRunnerState>>,
+    ffmpeg_path: String,
+    ffprobe_path: String,
+    encoders: Vec<String>,
+    items: Vec<ConvertJobInput>,
+    ext: String,
+    reencode: bool,
+    cover: Option<CoverInput>,
+) -> Result<(), String> {
+    run_convert_batch(
+        app,
+        runner.inner().clone(),
+        ffmpeg_path,
+        ffprobe_path,
+        encoders,
+        items,
+        ext,
+        reencode,
+        cover,
+    )
+}
+
+#[tauri::command]
+fn cancel_jobs_cmd(runner: State<'_, Arc<JobRunnerState>>) {
+    runner.cancel_and_cleanup();
+}
+
+#[tauri::command]
+fn rename_output_cmd(old_path: String, new_stem: String) -> Result<String, String> {
+    validate_windows_stem(&new_stem)?;
+    let old = Path::new(&old_path);
+    if !old.is_file() {
+        return Err("Output file no longer exists on disk.".into());
+    }
+    if let Some(current_stem) = old.file_stem().and_then(|s| s.to_str()) {
+        if current_stem.eq_ignore_ascii_case(&new_stem) {
+            return Ok(old_path);
+        }
+    }
+    let folder = old.parent().ok_or_else(|| "Invalid output folder".to_string())?;
+    let ext = old
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mkv");
+    let target = unique_path(folder, &new_stem, ext, &HashSet::new());
+    fs::rename(old, &target).map_err(|e| format!("Could not rename file: {e}"))?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn show_in_folder_cmd(path: String) -> Result<(), String> {
+    let target = Path::new(&path);
+    #[cfg(target_os = "windows")]
+    {
+        if target.is_file() {
+            Command::new("explorer")
+                .arg(format!("/select,{path}"))
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else if let Some(parent) = target.parent() {
+            Command::new("explorer")
+                .arg(parent)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn prepare_trim_cmd(
+    app: tauri::AppHandle,
+    prep: State<'_, Arc<TrimPrepState>>,
+    temp_ws: State<'_, Arc<TempWorkspace>>,
+    ffmpeg_path: String,
+    ffprobe_path: String,
+    encoders: Vec<String>,
+    file_path: String,
+) -> u64 {
+    start_prepare_trim(
+        app,
+        prep.inner().clone(),
+        temp_ws.inner().clone(),
+        ffmpeg_path,
+        ffprobe_path,
+        encoders,
+        file_path,
+    )
+}
+
+#[tauri::command]
+fn build_trim_proxy_cmd(
+    temp_ws: State<'_, Arc<TempWorkspace>>,
+    ffmpeg_path: String,
+    encoders: Vec<String>,
+    working: ProbedMedia,
+) -> Result<String, String> {
+    let proxy_out = temp_ws.next_path("trim_proxy_fallback_", "mp4");
+    let enc_set: HashSet<String> = encoders.into_iter().collect();
+    build_lowres_proxy(&PathBuf::from(ffmpeg_path), &working, &proxy_out, &enc_set)?;
+    Ok(proxy_out.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn clear_trim_prep_cmd(prep: State<'_, Arc<TrimPrepState>>) {
+    prep.cancel_all();
+}
+
+#[tauri::command]
+fn start_trim_cmd(
+    app: tauri::AppHandle,
+    runner: State<'_, Arc<JobRunnerState>>,
+    ffmpeg_path: String,
+    encoders: Vec<String>,
+    original_path: String,
+    working: ProbedMedia,
+    start: f64,
+    end: f64,
+    ext: String,
+    exact: bool,
+    output_stem: String,
+    output_dir: String,
+) -> Result<(), String> {
+    run_trim_export(
+        app,
+        runner.inner().clone(),
+        ffmpeg_path,
+        encoders,
+        original_path,
+        working,
+        start,
+        end,
+        ext,
+        exact,
+        output_stem,
+        output_dir,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_trim_segments_cmd(
+    app: tauri::AppHandle,
+    runner: State<'_, Arc<JobRunnerState>>,
+    temp_ws: State<'_, Arc<TempWorkspace>>,
+    ffmpeg_path: String,
+    encoders: Vec<String>,
+    original_path: String,
+    working: ProbedMedia,
+    segments: Vec<TrimSegmentInput>,
+    merge: bool,
+    ext: String,
+    exact: bool,
+    output_stem: String,
+    output_dir: String,
+    cover: Option<CoverInput>,
+) -> Result<(), String> {
+    run_trim_segments_export(
+        app,
+        runner.inner().clone(),
+        temp_ws.inner().clone(),
+        ffmpeg_path,
+        encoders,
+        original_path,
+        working,
+        segments,
+        merge,
+        ext,
+        exact,
+        output_stem,
+        output_dir,
+        cover,
+    )
+}
+
+#[tauri::command]
+async fn save_frame_cmd(
+    app: tauri::AppHandle,
+    ffmpeg_path: String,
+    input_path: String,
+    timestamp: f64,
+    output_stem: String,
+    output_dir: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_frame_png(
+            &app,
+            &ffmpeg_path,
+            &input_path,
+            timestamp,
+            &output_stem,
+            &output_dir,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_compress_cmd(
+    app: tauri::AppHandle,
+    runner: State<'_, Arc<JobRunnerState>>,
+    ffmpeg_path: String,
+    ffprobe_path: String,
+    encoders: Vec<String>,
+    input_path: String,
+    preset: String,
+    target_size_mb: f64,
+    max_height: u32,
+    ext: String,
+    output_stem: String,
+    output_dir: String,
+) -> Result<(), String> {
+    run_compress_export(
+        app,
+        runner.inner().clone(),
+        ffmpeg_path,
+        ffprobe_path,
+        encoders,
+        input_path,
+        preset,
+        target_size_mb,
+        max_height,
+        ext,
+        output_stem,
+        output_dir,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_gif_cmd(
+    app: tauri::AppHandle,
+    runner: State<'_, Arc<JobRunnerState>>,
+    ffmpeg_path: String,
+    ffprobe_path: String,
+    input_path: String,
+    start: f64,
+    end: f64,
+    fps: u32,
+    width: u32,
+    output_stem: String,
+    output_dir: String,
+) -> Result<(), String> {
+    run_gif_export(
+        app,
+        runner.inner().clone(),
+        ffmpeg_path,
+        ffprobe_path,
+        input_path,
+        start,
+        end,
+        fps,
+        width,
+        output_stem,
+        output_dir,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_audio_tool_cmd(
+    app: tauri::AppHandle,
+    runner: State<'_, Arc<JobRunnerState>>,
+    ffmpeg_path: String,
+    ffprobe_path: String,
+    encoders: Vec<String>,
+    input_path: String,
+    action: String,
+    extract_format: String,
+    output_stem: String,
+    output_dir: String,
+) -> Result<(), String> {
+    run_audio_tool_export(
+        app,
+        runner.inner().clone(),
+        ffmpeg_path,
+        ffprobe_path,
+        encoders,
+        input_path,
+        action,
+        extract_format,
+        output_stem,
+        output_dir,
+    )
+}
+
+#[tauri::command]
+fn open_losslesscut_cmd(losslesscut_path: String, file_path: Option<String>) -> Result<(), String> {
+    let exe = Path::new(&losslesscut_path);
+    if !exe.is_file() {
+        return Err("LosslessCut.exe not found.".into());
+    }
+    let mut cmd = Command::new(exe);
+    if let Some(f) = file_path {
+        if !f.trim().is_empty() {
+            cmd.arg(f);
+        }
+    }
+    cmd.spawn().map_err(|e| format!("Failed to launch LosslessCut: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn extract_join_thumbnails_cmd(
+    ffmpeg_path: String,
+    items: Vec<JoinThumbRequest>,
+) -> HashMap<String, String> {
+    tauri::async_runtime::spawn_blocking(move || extract_join_thumbnails(&ffmpeg_path, items))
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_join_cmd(
+    app: tauri::AppHandle,
+    runner: State<'_, Arc<JobRunnerState>>,
+    temp_ws: State<'_, Arc<TempWorkspace>>,
+    ffmpeg_path: String,
+    ffprobe_path: String,
+    encoders: Vec<String>,
+    input_paths: Vec<String>,
+    ext: String,
+    allow_reencode: bool,
+    output_stem: String,
+    output_dir: String,
+) -> Result<(), String> {
+    run_join_export(
+        app,
+        runner.inner().clone(),
+        temp_ws.inner().clone(),
+        ffmpeg_path,
+        ffprobe_path,
+        encoders,
+        input_paths,
+        ext,
+        allow_reencode,
+        output_stem,
+        output_dir,
+    )
+}
+
+#[tauri::command]
+fn set_window_theme_cmd(window: tauri::WebviewWindow, theme: String) -> Result<(), String> {
+    let (target, mica) = match theme.as_str() {
+        "light" => (Some(Theme::Light), Effect::MicaLight),
+        "dark" => (Some(Theme::Dark), Effect::MicaDark),
+        _ => (None, Effect::Mica),
+    };
+    let _ = window.set_theme(target);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window.set_effects(EffectsBuilder::new().effect(mica).build());
+    }
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let runner_state = Arc::new(JobRunnerState::default());
+    let runner_for_exit = runner_state.clone();
+    let trim_prep = Arc::new(TrimPrepState::default());
+    let trim_prep_for_exit = trim_prep.clone();
+    let temp_ws = Arc::new(TempWorkspace::new());
+    let temp_ws_for_exit = temp_ws.clone();
+    let bounds_tracker = Arc::new(WindowBoundsTracker::default());
+    let bounds_for_setup = bounds_tracker.clone();
+    let bounds_for_window = bounds_tracker.clone();
+    let bounds_for_exit = bounds_tracker.clone();
+
+    let app = tauri::Builder::default()
+        .manage(InstallController {
+            cancel_flag: Mutex::new(None),
+        })
+        .manage(bounds_tracker)
+        .manage(runner_state)
+        .manage(trim_prep)
+        .manage(temp_ws)
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            startup_init_cmd,
+            save_settings_cmd,
+            detect_ffmpeg_cmd,
+            select_manual_ffmpeg_cmd,
+            install_ffmpeg_cmd,
+            cancel_ffmpeg_install_cmd,
+            probe_files_cmd,
+            resolve_output_paths_cmd,
+            start_convert_cmd,
+            cancel_jobs_cmd,
+            rename_output_cmd,
+            show_in_folder_cmd,
+            prepare_trim_cmd,
+            build_trim_proxy_cmd,
+            clear_trim_prep_cmd,
+            start_trim_cmd,
+            start_trim_segments_cmd,
+            save_frame_cmd,
+            start_compress_cmd,
+            start_gif_cmd,
+            start_audio_tool_cmd,
+            extract_join_thumbnails_cmd,
+            start_join_cmd,
+            open_losslesscut_cmd,
+            set_window_theme_cmd,
+        ])
+        .setup(move |app| {
+            let initial_settings = load_settings();
+            bounds_for_setup.init_from(&initial_settings);
+            if let Some(window) = app.get_webview_window("main") {
+                if let (Some(w), Some(h)) =
+                    (initial_settings.window_width, initial_settings.window_height)
+                {
+                    if w >= 900 && h >= 640 {
+                        let _ = window.set_size(tauri::LogicalSize::new(w as f64, h as f64));
+                    }
+                }
+                if initial_settings.window_maximized {
+                    let _ = window.maximize();
+                }
+                let (target, mica) = match initial_settings.theme.as_str() {
+                    "dark" => (Some(Theme::Dark), Effect::MicaDark),
+                    "system" => (None, Effect::Mica),
+                    _ => (Some(Theme::Light), Effect::MicaLight),
+                };
+                let _ = window.set_theme(target);
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = window.set_effects(EffectsBuilder::new().effect(mica).build());
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                tauri::WindowEvent::Resized(size) => {
+                    if !window.is_minimized().unwrap_or(false) {
+                        let is_max = window.is_maximized().unwrap_or(false);
+                        bounds_for_window.maximized.store(is_max, Ordering::Relaxed);
+                        if !is_max {
+                            let scale = window.scale_factor().unwrap_or(1.0);
+                            let logical = size.to_logical::<u32>(scale);
+                            if logical.width >= 900 && logical.height >= 640 {
+                                if let Ok(mut w) = bounds_for_window.width.lock() {
+                                    *w = Some(logical.width);
+                                }
+                                if let Ok(mut h) = bounds_for_window.height.lock() {
+                                    *h = Some(logical.height);
+                                }
+                            }
+                        }
+                    }
+                }
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    bounds_for_window.flush_to_disk();
+                }
+                _ => {}
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(move |_app_handle, event| {
+        if matches!(event, RunEvent::Exit) {
+            bounds_for_exit.flush_to_disk();
+            trim_prep_for_exit.cancel_all();
+            runner_for_exit.cancel_and_cleanup();
+            temp_ws_for_exit.cleanup();
+        }
+    });
+}

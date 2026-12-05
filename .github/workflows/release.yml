@@ -1,0 +1,65 @@
+name: Release Windows Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies & run tests
+        run: |
+          npm ci
+          npm test
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build & upload installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "PureCut ${{ github.ref_name }}"
+          releaseBody: |
+            Windows 10/11 installer (NSIS + MSI) and portable executable for PureCut. First launch offers a one-click FFmpeg installer (~113 MB, SHA-256 verified) if FFmpeg isn't already installed.
+
+            Note: Unsigned release — if Windows SmartScreen prompts, click **More info -> Run anyway**. Verify downloads against `SHA256SUMS.txt`.
+          releaseDraft: false
+          prerelease: false
+
+      - name: Upload portable exe & SHA256SUMS.txt
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = (Get-Content package.json | ConvertFrom-Json).version
+          $portable = "src-tauri\target\release\PureCut_${ver}_x64_portable.exe"
+          Copy-Item "src-tauri\target\release\purecut.exe" $portable -Force
+
+          $nsis = Get-ChildItem "src-tauri\target\release\bundle\nsis\*.exe" | Select-Object -First 1
+          $msi = Get-ChildItem "src-tauri\target\release\bundle\msi\*.msi" | Select-Object -First 1
+          Get-FileHash -Algorithm SHA256 $nsis.FullName, $msi.FullName, (Resolve-Path $portable).Path |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content -Encoding UTF8 "SHA256SUMS.txt"
+
+          gh release upload "${{ github.ref_name }}" $portable "SHA256SUMS.txt" --clobber
