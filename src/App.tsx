@@ -1,0 +1,2559 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArrowLeftRight,
+  Combine,
+  Loader2,
+  Scissors,
+  Upload,
+  Wrench,
+} from "lucide-react";
+import { ConvertInspector, ConvertView } from "./components/ConvertView";
+import { InspectorPanel, SlimBottomBar } from "./components/InspectorPanel";
+import { JoinInspector, JoinView } from "./components/JoinView";
+import { LogDrawer, RenameSheet } from "./components/ProgressAndLog";
+import { SettingsSheet } from "./components/SettingsSheet";
+import { SetupScreen } from "./components/SetupScreen";
+import { Sidebar } from "./components/Sidebar";
+import { TitleBar } from "./components/TitleBar";
+import {
+  getToolsOutputExt,
+  ToolsInspector,
+  ToolsView,
+} from "./components/ToolsView";
+import { TrimInspector, TrimView } from "./components/TrimView";
+import { WASM_ENCODERS } from "./utils/wasmBridge";
+import {
+  DEFAULT_SETTINGS,
+  FFMPEG_RELEASE_META,
+  FULL_ENCODERS,
+  INITIAL_LOGS,
+  LIMITED_ENCODERS,
+  MOCK_CONVERT_ITEMS,
+  MOCK_EXISTING_FILES,
+  MOCK_JOIN_MATCHING,
+  MOCK_JOIN_MISMATCHED,
+  MOCK_TRIM_VIDEO,
+} from "./data/mockData";
+import {
+  AppSettings,
+  ConvertItem,
+  ConvertScreenState,
+  CoverConfig,
+  FfmpegInstallState,
+  JobStatus,
+  JoinScreenState,
+  LogEntry,
+  NavTab,
+  OutputFormat,
+  RecentFileEntry,
+  ThemeMode,
+  ToolsScreenState,
+  TrimScreenState,
+  VideoFormat,
+} from "./types/video";
+import {
+  analyzeJoin,
+  applyBatchPattern,
+  copyProblems,
+  createInitialSegments,
+  firstStream,
+  fmtTime,
+  getKeptSegments,
+  getReencodeUnsupportedReason,
+  getTotalKeptDuration,
+  resolveOutputPath,
+  validateWindowsFilename,
+} from "./utils/media";
+import {
+  CoverInputPayload,
+  ensureFfmpegLoaded,
+  isTauriRuntime,
+  mapSourceLabel,
+  pickFfmpegExeDialog,
+  pickImageFileDialog,
+  pickMediaFilesDialog,
+  pickOutputFolderDialog,
+  pickSingleMediaFileDialog,
+  ProbedMediaPayload,
+  registerBrowserFile,
+  setWasmEventListeners,
+  StartupPayload,
+  tauriBuildTrimProxy,
+  tauriCancelFfmpegInstall,
+  tauriCancelJobs,
+  tauriClearTrimPrep,
+  tauriConvertFileSrc,
+  tauriDetectFfmpeg,
+  tauriExtractJoinThumbnails,
+  tauriInstallFfmpeg,
+  tauriOpenLosslessCut,
+  tauriPrepareTrim,
+  tauriProbeFiles,
+  tauriRenameOutput,
+  tauriResolveOutputPaths,
+  tauriSaveFrame,
+  tauriSaveSettings,
+  tauriSelectManualFfmpeg,
+  tauriSetWindowTheme,
+  tauriShowInFolder,
+  tauriStartAudioTool,
+  tauriStartCompress,
+  tauriStartConvert,
+  tauriStartGif,
+  tauriStartJoin,
+  tauriStartTrimSegments,
+  tauriStartupInit,
+  toMediaInfo,
+} from "./utils/tauriBridge";
+
+const INSPECTOR_STORAGE_KEY = "videotool.inspectorOpen";
+const SIDEBAR_STORAGE_KEY = "videotool.sidebarOpen";
+
+function nowStamp(): string {
+  return new Date().toTimeString().slice(0, 8);
+}
+
+function readStoredBool(key: string, fallback = true): boolean {
+  try {
+    const val = localStorage.getItem(key);
+    return val === null ? fallback : val === "true";
+  } catch {
+    return fallback;
+  }
+}
+
+function toCoverPayload(cover: CoverConfig | null): CoverInputPayload | null {
+  if (!cover) return null;
+  return {
+    imagePath: cover.imagePath,
+    mode: cover.mode,
+    durationSec: cover.durationSec,
+  };
+}
+
+function parseVideoFormat(val: string | undefined, fallback: VideoFormat): VideoFormat {
+  return val === "mkv" || val === "mp4" || val === "mov" || val === "webm"
+    ? val
+    : fallback;
+}
+
+function parseOutputFormat(val: string | undefined, fallback: OutputFormat): OutputFormat {
+  return val === "mkv" || val === "mp4" || val === "mov" || val === "webm" || val === "mp3"
+    ? val
+    : fallback;
+}
+
+const MOCK_WAVEFORM_PEAKS = Array.from({ length: 80 }, (_, i) =>
+  Number((0.2 + 0.6 * Math.abs(Math.sin(i * 0.35))).toFixed(2)),
+);
+
+const IDLE_INSTALL: FfmpegInstallState = {
+  phase: "idle",
+  downloadedBytes: 0,
+  totalBytes: FFMPEG_RELEASE_META.downloadSizeBytes,
+  percent: 0,
+};
+
+const EMPTY_TRIM_STATE: TrimScreenState = {
+  video: null,
+  workingVideo: null,
+  workingRaw: null,
+  previewUrl: null,
+  previewMode: null,
+  prepStatus: null,
+  keyframesLoading: false,
+  thumbnails: [],
+  waveform: [],
+  showWaveform: true,
+  playbackSpeed: 1,
+  currentTime: 0,
+  startTime: 0,
+  endTime: 0,
+  multiCut: false,
+  segments: [],
+  activeSegmentId: null,
+  exportMode: "merge",
+  skipCutParts: true,
+  format: "mkv",
+  exact: false,
+  outputStem: "",
+  cover: null,
+};
+
+const MOCK_INITIAL_TRIM_STATE: TrimScreenState = {
+  video: MOCK_TRIM_VIDEO,
+  workingVideo: MOCK_TRIM_VIDEO,
+  workingRaw: null,
+  previewUrl: null,
+  previewMode: null,
+  prepStatus: null,
+  keyframesLoading: false,
+  thumbnails: [],
+  waveform: MOCK_WAVEFORM_PEAKS,
+  showWaveform: true,
+  playbackSpeed: 1,
+  currentTime: 42.5,
+  startTime: 42.5,
+  endTime: 145.0,
+  multiCut: false,
+  segments: [
+    { id: "mock-seg-1", start: 42.5, end: 145.0, keep: true },
+  ],
+  activeSegmentId: "mock-seg-1",
+  exportMode: "merge",
+  skipCutParts: true,
+  format: "mkv",
+  exact: false,
+  outputStem: `${MOCK_TRIM_VIDEO.stem}_trimmed`,
+  cover: null,
+};
+
+const EMPTY_JOIN_STATE: JoinScreenState = {
+  clips: [],
+  presetMode: "matching",
+  format: "mkv",
+  outputStem: "joined",
+};
+
+const INITIAL_JOIN_STATE: JoinScreenState = {
+  clips: MOCK_JOIN_MATCHING,
+  presetMode: "matching",
+  format: "mkv",
+  outputStem: `${MOCK_JOIN_MATCHING[0].stem}_joined`,
+};
+
+const EMPTY_TOOLS_STATE: ToolsScreenState = {
+  video: null,
+  subMode: "compress",
+  compressPreset: "balanced",
+  targetSizeMb: 25,
+  maxHeight: 0,
+  compressFormat: "mp4",
+  gifStart: 0,
+  gifEnd: 5,
+  gifFps: 15,
+  gifWidth: 480,
+  audioAction: "extract",
+  audioExtractFormat: "mp3",
+  outputStem: "",
+};
+
+const MOCK_INITIAL_TOOLS_STATE: ToolsScreenState = {
+  ...EMPTY_TOOLS_STATE,
+  video: MOCK_TRIM_VIDEO,
+  gifEnd: 6,
+  outputStem: `${MOCK_TRIM_VIDEO.stem}_compressed`,
+};
+
+export function App() {
+  const inTauri = true;
+  const isNativeTauri = isTauriRuntime();
+
+  const [activeTab, setActiveTab] = useState<NavTab>("trim");
+  const [startupLoading] = useState<boolean>(false);
+  const [wasmStatus, setWasmStatus] = useState<{
+    ready: boolean;
+    loading: boolean;
+    multiThreaded: boolean;
+    error: string | null;
+  }>({
+    ready: false,
+    loading: true,
+    multiThreaded: false,
+    error: null,
+  });
+  const [settings, setSettings] = useState<AppSettings>(() => ({
+    ffmpegPath: "ffmpeg.wasm",
+    ffmpegVersion: "0.12 (WebAssembly)",
+    ffmpegSource: "System PATH",
+    ffprobeFound: true,
+    losslessCutPath: null,
+    encoders: WASM_ENCODERS,
+    defaultOutputDir: "Downloads",
+    theme: "light",
+    reduceMotion: false,
+  }));
+  const [ffprobePath, setFfprobePath] = useState<string>("ffmpeg.wasm");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [ffmpegError, setFfmpegError] = useState<string | null>(null);
+
+  // Responsive breakpoints for 3-pane layout
+  const [winWidth, setWinWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1160,
+  );
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
+    readStoredBool(SIDEBAR_STORAGE_KEY, true),
+  );
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() =>
+    readStoredBool(INSPECTOR_STORAGE_KEY, true),
+  );
+  const [overlayInspectorOpen, setOverlayInspectorOpen] = useState(false);
+
+  // Automatic FFmpeg Setup state
+  const [installState, setInstallState] = useState<FfmpegInstallState>(IDLE_INSTALL);
+  const installTimerRef = useRef<number | null>(null);
+
+  // Per-session output folder override (empty = same as source / settings default)
+  const [outputDir, setOutputDir] = useState("");
+  const [existingFiles, setExistingFiles] = useState<Set<string>>(() =>
+    inTauri ? new Set<string>() : new Set(MOCK_EXISTING_FILES),
+  );
+  const [resolvedConvertMap, setResolvedConvertMap] = useState<
+    Record<string, { fullPath: string; finalStem: string; collisionAdjusted: boolean }>
+  >({});
+  const [resolvedTrimPath, setResolvedTrimPath] = useState<{
+    fullPath: string;
+    finalStem: string;
+    collisionAdjusted: boolean;
+  } | null>(null);
+  const [resolvedJoinPath, setResolvedJoinPath] = useState<{
+    fullPath: string;
+    finalStem: string;
+    collisionAdjusted: boolean;
+  } | null>(null);
+  const [resolvedToolsPath, setResolvedToolsPath] = useState<{
+    fullPath: string;
+    finalStem: string;
+    collisionAdjusted: boolean;
+  } | null>(null);
+
+  // Recent files across sessions (persisted to settings.json)
+  const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>([]);
+
+  // Persistent per-screen states
+  const [trimState, setTrimState] = useState<TrimScreenState>(() =>
+    inTauri ? EMPTY_TRIM_STATE : MOCK_INITIAL_TRIM_STATE,
+  );
+  const [trimTimeError, setTrimTimeError] = useState<string | null>(null);
+  const trimGenRef = useRef<number>(0);
+
+  const [convertState, setConvertState] = useState<ConvertScreenState>(() => ({
+    items: inTauri ? [] : MOCK_CONVERT_ITEMS,
+    focusedId: inTauri ? null : (MOCK_CONVERT_ITEMS[0]?.id ?? null),
+    format: "mkv",
+    reencode: false,
+    pattern: "{name}_{n}",
+    cover: null,
+  }));
+  const [joinState, setJoinState] = useState<JoinScreenState>(() =>
+    inTauri ? EMPTY_JOIN_STATE : INITIAL_JOIN_STATE,
+  );
+  const [toolsState, setToolsState] = useState<ToolsScreenState>(() =>
+    inTauri ? EMPTY_TOOLS_STATE : MOCK_INITIAL_TOOLS_STATE,
+  );
+  const [joinConfirmOpen, setJoinConfirmOpen] = useState(false);
+
+  // Job, Rename modal & Log drawer states
+  const [job, setJob] = useState<JobStatus>({
+    state: "idle",
+    label: "Ready",
+    progress: 0,
+  });
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
+  const [logs, setLogs] = useState<LogEntry[]>(() => (inTauri ? [] : INITIAL_LOGS));
+  const [draggingOver, setDraggingOver] = useState(false);
+
+  const timerRef = useRef<number | null>(null);
+
+  const ffmpegReady = Boolean(settings.ffmpegPath && settings.ffprobeFound);
+  const busy = job.state === "running";
+  const sidebarCollapsed = winWidth < 1100;
+  const inspectorOverlayMode = winWidth < 960;
+  const effectiveInspectorOpen =
+    ffmpegReady && (inspectorOverlayMode ? overlayInspectorOpen : inspectorOpen);
+
+  const appendLog = useCallback((level: LogEntry["level"], text: string) => {
+    setLogs((prev) => [
+      ...prev,
+      {
+        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        time: nowStamp(),
+        level,
+        text,
+      },
+    ]);
+  }, []);
+
+  const persistSnapshotRef = useRef({
+    settings,
+    inspectorOpen,
+    trimFormat: trimState.format,
+    convertFormat: convertState.format,
+    joinFormat: joinState.format,
+    toolsFormat: toolsState.compressFormat,
+    recentFiles,
+  });
+  persistSnapshotRef.current = {
+    settings,
+    inspectorOpen,
+    trimFormat: trimState.format,
+    convertFormat: convertState.format,
+    joinFormat: joinState.format,
+    toolsFormat: toolsState.compressFormat,
+    recentFiles,
+  };
+
+  const persistSettings = useCallback(
+    (
+      nextSettings: AppSettings,
+      nextInspectorOpen: boolean,
+      overrides?: Partial<{
+        lastTrimFormat: VideoFormat;
+        lastConvertFormat: OutputFormat;
+        lastJoinFormat: VideoFormat;
+        lastToolsFormat: "mp4" | "mkv";
+        recentFiles: RecentFileEntry[];
+      }>,
+    ) => {
+      if (!inTauri) return;
+      const cur = persistSnapshotRef.current;
+      void tauriSaveSettings({
+        ffmpegPath: nextSettings.ffmpegPath || null,
+        ffmpegSource: nextSettings.ffmpegSource,
+        defaultOutputDir: nextSettings.defaultOutputDir,
+        theme: nextSettings.theme,
+        reduceMotion: nextSettings.reduceMotion,
+        inspectorOpen: nextInspectorOpen,
+        lastTrimFormat: overrides?.lastTrimFormat ?? cur.trimFormat,
+        lastConvertFormat: overrides?.lastConvertFormat ?? cur.convertFormat,
+        lastJoinFormat: overrides?.lastJoinFormat ?? cur.joinFormat,
+        lastToolsFormat: overrides?.lastToolsFormat ?? cur.toolsFormat,
+        recentFiles: overrides?.recentFiles ?? cur.recentFiles,
+      }).catch((err) => {
+        appendLog("warn", `Could not save settings: ${String(err)}`);
+      });
+    },
+    [inTauri, appendLog],
+  );
+
+  const recordRecentFiles = useCallback(
+    (entries: Array<{ path: string; fileName: string }>, tool: NavTab) => {
+      if (!inTauri || entries.length === 0) return;
+      setRecentFiles((prev) => {
+        const now = Date.now();
+        const incoming: RecentFileEntry[] = entries.map((e) => ({
+          path: e.path,
+          fileName: e.fileName,
+          tool,
+          timestampMs: now,
+        }));
+        const seen = new Set(incoming.map((e) => e.path.toLowerCase()));
+        const next = [
+          ...incoming,
+          ...prev.filter((p) => !seen.has(p.path.toLowerCase())),
+        ].slice(0, 10);
+        const cur = persistSnapshotRef.current;
+        persistSettings(cur.settings, cur.inspectorOpen, { recentFiles: next });
+        return next;
+      });
+    },
+    [inTauri, persistSettings],
+  );
+
+  const applyStartupPayload = useCallback(
+    (payload: StartupPayload) => {
+      const ff = payload.ffmpeg;
+      setFfprobePath(ff?.ffprobePath ?? "");
+      setOutputDir(payload.settings.defaultOutputDir || "");
+      setInspectorOpen(payload.settings.inspectorOpen);
+      setRecentFiles(payload.settings.recentFiles || []);
+      setTrimState((prev) => ({
+        ...prev,
+        format: parseVideoFormat(payload.settings.lastTrimFormat, prev.format),
+      }));
+      setConvertState((prev) => ({
+        ...prev,
+        format: parseOutputFormat(payload.settings.lastConvertFormat, prev.format),
+      }));
+      setJoinState((prev) => ({
+        ...prev,
+        format: parseVideoFormat(payload.settings.lastJoinFormat, prev.format),
+      }));
+      setToolsState((prev) => ({
+        ...prev,
+        compressFormat: payload.settings.lastToolsFormat === "mkv" ? "mkv" : "mp4",
+      }));
+      setSettings({
+        ffmpegPath: ff?.ffmpegPath ?? "",
+        ffmpegVersion: ff?.version ?? "",
+        ffmpegSource: mapSourceLabel(ff?.source ?? payload.settings.ffmpegSource),
+        ffprobeFound: Boolean(ff),
+        losslessCutPath: payload.losslessCutPath,
+        encoders: ff?.encoders ?? [],
+        defaultOutputDir: payload.settings.defaultOutputDir || "",
+        theme: payload.settings.theme || "light",
+        reduceMotion: Boolean(payload.settings.reduceMotion),
+      });
+      if (ff) {
+        appendLog(
+          "info",
+          `FFmpeg ready [${ff.source}]: ${ff.ffmpegPath} (v${ff.version}, ${ff.encoders.length} encoders)`,
+        );
+      } else {
+        appendLog(
+          "warn",
+          "No valid FFmpeg + ffprobe pair detected automatically. Setup required.",
+        );
+      }
+    },
+    [appendLog],
+  );
+
+  // Startup initialization & auto-load ffmpeg-core.wasm (non-blocking)
+  useEffect(() => {
+    void tauriStartupInit()
+      .then((payload) => {
+        applyStartupPayload(payload);
+      })
+      .catch((err) => {
+        appendLog("error", `Startup settings load failed: ${String(err)}`);
+      });
+    void ensureFfmpegLoaded().catch(() => {});
+  }, [applyStartupPayload, appendLog]);
+
+  // Listen to browser wasmBridge progress, logs, FFmpeg status, and Trim prep events
+  useEffect(() => {
+    return setWasmEventListeners({
+      onFfmpegStatus: (st) => {
+        setWasmStatus(st);
+        if (st.ready) {
+          setSettings((prev) => ({
+            ...prev,
+            ffmpegVersion: st.multiThreaded
+              ? "0.12 (WebAssembly · Multi-threaded)"
+              : "0.12 (WebAssembly)",
+          }));
+        }
+      },
+      onProgress: (p) => {
+        setJob({
+          state: p.state,
+          label: p.label,
+          progress: p.progress,
+          outputPath: p.outputPath,
+          outputCount: p.outputCount,
+          errorMessage: p.errorMessage,
+        });
+      },
+      onLog: (l) => {
+        appendLog(l.level as LogEntry["level"], l.text);
+      },
+      onTrimStatus: (e) => {
+        if (e.generation !== trimGenRef.current) return;
+        setTrimState((prev) => ({ ...prev, prepStatus: e.status }));
+      },
+      onTrimReady: (e) => {
+        if (e.generation !== trimGenRef.current) return;
+        const orig = toMediaInfo(e.original);
+        const work = toMediaInfo(e.working);
+        const dur = work.duration ?? 0;
+        const initSegs = createInitialSegments(0, dur);
+        setTrimTimeError(null);
+        setTrimState((prev) => ({
+          ...prev,
+          video: orig,
+          workingVideo: work,
+          workingRaw: e.working,
+          prepStatus: "Loading preview…",
+          keyframesLoading: true,
+          thumbnails: [],
+          waveform: [],
+          currentTime: 0,
+          startTime: 0,
+          endTime: dur,
+          multiCut: false,
+          segments: initSegs,
+          activeSegmentId: initSegs[0]?.id ?? null,
+          exportMode: "merge",
+          skipCutParts: true,
+          outputStem: `${orig.stem}_trimmed`,
+        }));
+        recordRecentFiles(
+          [{ path: orig.path, fileName: orig.fileName }],
+          "trim",
+        );
+        appendLog("info", `Loaded for Trim: ${orig.fileName}`);
+      },
+      onTrimWaveform: (e) => {
+        if (e.generation !== trimGenRef.current) return;
+        setTrimState((prev) => ({
+          ...prev,
+          waveform: e.peaks,
+        }));
+      },
+      onTrimKeyframes: (e) => {
+        if (e.generation !== trimGenRef.current) return;
+        setTrimState((prev) => ({
+          ...prev,
+          keyframesLoading: false,
+          workingVideo: prev.workingVideo
+            ? { ...prev.workingVideo, keyframes: e.keyframes }
+            : null,
+        }));
+      },
+      onTrimThumbnails: (e) => {
+        if (e.generation !== trimGenRef.current) return;
+        setTrimState((prev) => ({
+          ...prev,
+          thumbnails: e.thumbnails,
+        }));
+      },
+      onTrimPreview: (e) => {
+        if (e.generation !== trimGenRef.current) return;
+        setTrimState((prev) => ({
+          ...prev,
+          previewUrl: e.previewPath,
+          previewMode: e.mode,
+          prepStatus: null,
+        }));
+      },
+      onTrimError: (e) => {
+        if (e.generation !== trimGenRef.current) return;
+        setTrimState((prev) => ({ ...prev, prepStatus: null }));
+        setJob({
+          state: "error",
+          label: "Could not load video",
+          progress: 0,
+          errorMessage: e.message,
+        });
+        appendLog("error", `Trim load error: ${e.message}`);
+      },
+    });
+  }, [appendLog, recordRecentFiles]);
+
+  const loadTrimFile = useCallback(
+    async (filePath: string) => {
+      if (!inTauri) {
+        setTrimState(MOCK_INITIAL_TRIM_STATE);
+        setTrimTimeError(null);
+        return;
+      }
+      if (!settings.ffmpegPath || !ffprobePath) {
+        appendLog("warn", "FFmpeg is not ready yet.");
+        return;
+      }
+      setTrimTimeError(null);
+      setTrimState({
+        ...EMPTY_TRIM_STATE,
+        format: trimState.format,
+        exact: trimState.exact,
+        showWaveform: trimState.showWaveform,
+        playbackSpeed: trimState.playbackSpeed,
+        cover: trimState.cover,
+        prepStatus: "Preparing video…",
+      });
+      try {
+        const gen = await tauriPrepareTrim({
+          ffmpegPath: settings.ffmpegPath,
+          ffprobePath,
+          encoders: settings.encoders,
+          filePath,
+        });
+        trimGenRef.current = gen;
+      } catch (err) {
+        setTrimState((prev) => ({ ...prev, prepStatus: null }));
+        appendLog("error", `Could not load video: ${String(err)}`);
+      }
+    },
+    [
+      inTauri,
+      settings.ffmpegPath,
+      settings.encoders,
+      ffprobePath,
+      trimState.format,
+      trimState.exact,
+      trimState.showWaveform,
+      trimState.playbackSpeed,
+      trimState.cover,
+      appendLog,
+    ],
+  );
+
+  const handleTrimProxyFallback = useCallback(async () => {
+    if (!inTauri || !trimState.workingRaw || !settings.ffmpegPath) return;
+    const gen = trimGenRef.current;
+    setTrimState((prev) => ({
+      ...prev,
+      prepStatus: "Building H.264 preview proxy…",
+    }));
+    try {
+      const proxyPath = await tauriBuildTrimProxy({
+        ffmpegPath: settings.ffmpegPath,
+        encoders: settings.encoders,
+        working: trimState.workingRaw as ProbedMediaPayload,
+      });
+      if (gen !== trimGenRef.current) return;
+      const url = await tauriConvertFileSrc(proxyPath);
+      if (gen !== trimGenRef.current) return;
+      setTrimState((prev) => ({
+        ...prev,
+        previewUrl: url,
+        previewMode: "proxy",
+        prepStatus: null,
+      }));
+      appendLog("info", "Built low-res H.264 preview proxy (exports still use original/lossless source).");
+    } catch (err) {
+      if (gen !== trimGenRef.current) return;
+      setTrimState((prev) => ({ ...prev, prepStatus: null }));
+      appendLog("warn", `Preview proxy failed: ${String(err)}. You can still type times and export.`);
+    }
+  }, [inTauri, trimState.workingRaw, settings.ffmpegPath, settings.encoders, appendLog]);
+
+  const addConvertPaths = useCallback(
+    async (paths: string[]) => {
+      if (!paths.length) return;
+      if (!inTauri) {
+        setConvertState((prev) => ({
+          ...prev,
+          items: MOCK_CONVERT_ITEMS,
+          focusedId: MOCK_CONVERT_ITEMS[0]?.id ?? null,
+        }));
+        appendLog("info", "[Preview] Loaded sample media files into Convert.");
+        return;
+      }
+      if (!ffprobePath) {
+        appendLog("warn", "FFprobe is not ready yet.");
+        return;
+      }
+      try {
+        const res = await tauriProbeFiles(ffprobePath, paths);
+        for (const msg of res.skipped) {
+          appendLog("warn", msg);
+        }
+        if (res.probed.length > 0) {
+          const newItems: ConvertItem[] = res.probed.map((p) => {
+            const media = toMediaInfo(p);
+            return {
+              id: media.id,
+              media,
+              outputStem: `${media.stem}_converted`,
+              selected: false,
+            };
+          });
+          setConvertState((prev) => ({
+            ...prev,
+            items: [...prev.items, ...newItems],
+            focusedId: prev.focusedId ?? newItems[0].id,
+          }));
+          recordRecentFiles(
+            newItems.map((i) => ({ path: i.media.path, fileName: i.media.fileName })),
+            "convert",
+          );
+          if (activeTab !== "convert") {
+            setActiveTab("convert");
+          }
+          appendLog("info", `Added ${newItems.length} file(s) to Convert queue.`);
+        }
+      } catch (err) {
+        appendLog("error", `Failed to inspect dropped files: ${String(err)}`);
+      }
+    },
+    [inTauri, ffprobePath, activeTab, appendLog, recordRecentFiles],
+  );
+
+  const addJoinPaths = useCallback(
+    async (paths: string[]) => {
+      if (!paths.length) return;
+      if (!inTauri) {
+        setJoinState(INITIAL_JOIN_STATE);
+        return;
+      }
+      if (!ffprobePath) {
+        appendLog("warn", "FFprobe is not ready yet.");
+        return;
+      }
+      try {
+        const res = await tauriProbeFiles(ffprobePath, paths);
+        for (const msg of res.skipped) {
+          appendLog("warn", msg);
+        }
+        if (res.probed.length > 0) {
+          const newClips = res.probed.map((p) => toMediaInfo(p));
+          setJoinState((prev) => {
+            const combined = [...prev.clips, ...newClips];
+            const shouldSeedStem =
+              prev.clips.length === 0 || !prev.outputStem || prev.outputStem === "joined";
+            return {
+              ...prev,
+              clips: combined,
+              outputStem: shouldSeedStem
+                ? `${combined[0].stem}_joined`
+                : prev.outputStem,
+            };
+          });
+          recordRecentFiles(
+            newClips.map((c) => ({ path: c.path, fileName: c.fileName })),
+            "join",
+          );
+          appendLog("info", `Added ${newClips.length} clip(s) to Join list.`);
+
+          if (settings.ffmpegPath) {
+            void tauriExtractJoinThumbnails(
+              settings.ffmpegPath,
+              newClips.map((c) => ({ path: c.path, duration: c.duration })),
+            )
+              .then((thumbs) => {
+                if (Object.keys(thumbs).length === 0) return;
+                setJoinState((prev) => ({
+                  ...prev,
+                  clips: prev.clips.map((c) =>
+                    thumbs[c.path] ? { ...c, thumbnail: thumbs[c.path] } : c,
+                  ),
+                }));
+              })
+              .catch(() => {});
+          }
+        }
+      } catch (err) {
+        appendLog("error", `Failed to inspect clips for Join: ${String(err)}`);
+      }
+    },
+    [inTauri, ffprobePath, settings.ffmpegPath, appendLog, recordRecentFiles],
+  );
+
+  const loadToolsFile = useCallback(
+    async (filePath: string) => {
+      if (!inTauri) {
+        setToolsState((prev) => ({
+          ...prev,
+          video: MOCK_TRIM_VIDEO,
+          gifStart: 0,
+          gifEnd: 6,
+          outputStem: `${MOCK_TRIM_VIDEO.stem}_compressed`,
+        }));
+        return;
+      }
+      if (!ffprobePath) {
+        appendLog("warn", "FFprobe is not ready yet.");
+        return;
+      }
+      try {
+        const res = await tauriProbeFiles(ffprobePath, [filePath]);
+        for (const msg of res.skipped) {
+          appendLog("warn", msg);
+        }
+        if (res.probed.length > 0) {
+          const media = toMediaInfo(res.probed[0]);
+          const suffix =
+            toolsState.subMode === "gif"
+              ? "_clip"
+              : toolsState.subMode === "audio"
+                ? toolsState.audioAction === "remove"
+                  ? "_muted"
+                  : "_audio"
+                : "_compressed";
+          setToolsState((prev) => ({
+            ...prev,
+            video: media,
+            gifStart: 0,
+            gifEnd: Math.min(10, Math.max(1, media.duration ?? 5)),
+            outputStem: `${media.stem}${suffix}`,
+          }));
+          recordRecentFiles(
+            [{ path: media.path, fileName: media.fileName }],
+            "tools",
+          );
+          appendLog("info", `Loaded into Tools: ${media.fileName}`);
+        }
+      } catch (err) {
+        appendLog("error", `Could not inspect file for Tools: ${String(err)}`);
+      }
+    },
+    [inTauri, ffprobePath, toolsState.subMode, toolsState.audioAction, appendLog, recordRecentFiles],
+  );
+
+  const handleOpenRecent = useCallback(
+    (entry: RecentFileEntry) => {
+      if (busy) return;
+      if (activeTab === "trim") {
+        void loadTrimFile(entry.path);
+      } else if (activeTab === "join") {
+        void addJoinPaths([entry.path]);
+      } else if (activeTab === "tools") {
+        void loadToolsFile(entry.path);
+      } else {
+        void addConvertPaths([entry.path]);
+      }
+    },
+    [busy, activeTab, loadTrimFile, addJoinPaths, loadToolsFile, addConvertPaths],
+  );
+
+  // Browser HTML5 drag-and-drop handles local File objects directly on the root container
+  useEffect(() => {
+    if (!isNativeTauri) return;
+  }, [isNativeTauri]);
+
+  // Resolve real disk output paths for Convert
+  useEffect(() => {
+    if (!inTauri || convertState.items.length === 0) {
+      setResolvedConvertMap({});
+      return;
+    }
+    let cancelled = false;
+    const reqs = convertState.items.map((item) => ({
+      folder: outputDir || item.media.folder,
+      stem: item.outputStem || "output",
+      ext: convertState.format,
+    }));
+    void tauriResolveOutputPaths(reqs)
+      .then((res) => {
+        if (cancelled) return;
+        const map: Record<
+          string,
+          { fullPath: string; finalStem: string; collisionAdjusted: boolean }
+        > = {};
+        convertState.items.forEach((item, idx) => {
+          if (res[idx]) map[item.id] = res[idx];
+        });
+        setResolvedConvertMap(map);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [inTauri, convertState.items, convertState.format, outputDir]);
+
+  // Resolve real disk output path for Trim
+  useEffect(() => {
+    const activeMedia = trimState.workingVideo ?? trimState.video;
+    if (!inTauri || !activeMedia) {
+      setResolvedTrimPath(null);
+      return;
+    }
+    let cancelled = false;
+    const folder = outputDir || trimState.video?.folder || activeMedia.folder;
+    const kept = trimState.multiCut ? getKeptSegments(trimState.segments) : [];
+    const stemBase = trimState.outputStem || "output";
+    const resolvedStem =
+      trimState.multiCut && kept.length >= 2 && trimState.exportMode === "separate"
+        ? `${stemBase}_part1`
+        : stemBase;
+    void tauriResolveOutputPaths([
+      {
+        folder,
+        stem: resolvedStem,
+        ext: trimState.format,
+      },
+    ])
+      .then((res) => {
+        if (!cancelled && res[0]) setResolvedTrimPath(res[0]);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    inTauri,
+    trimState.video,
+    trimState.workingVideo,
+    trimState.outputStem,
+    trimState.format,
+    trimState.multiCut,
+    trimState.segments,
+    trimState.exportMode,
+    outputDir,
+  ]);
+
+  // Resolve real disk output path for Join
+  useEffect(() => {
+    const firstClip = joinState.clips[0];
+    if (!inTauri || !firstClip) {
+      setResolvedJoinPath(null);
+      return;
+    }
+    let cancelled = false;
+    const folder = outputDir || firstClip.folder;
+    void tauriResolveOutputPaths([
+      {
+        folder,
+        stem: joinState.outputStem || "joined",
+        ext: joinState.format,
+      },
+    ])
+      .then((res) => {
+        if (!cancelled && res[0]) setResolvedJoinPath(res[0]);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [inTauri, joinState.clips, joinState.outputStem, joinState.format, outputDir]);
+
+  // Resolve real disk output path for Tools
+  useEffect(() => {
+    const video = toolsState.video;
+    if (!inTauri || !video) {
+      setResolvedToolsPath(null);
+      return;
+    }
+    let cancelled = false;
+    const folder = outputDir || video.folder;
+    const ext = getToolsOutputExt(toolsState);
+    void tauriResolveOutputPaths([
+      {
+        folder,
+        stem: toolsState.outputStem || "output",
+        ext,
+      },
+    ])
+      .then((res) => {
+        if (!cancelled && res[0]) setResolvedToolsPath(res[0]);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    inTauri,
+    toolsState.video,
+    toolsState.outputStem,
+    toolsState.subMode,
+    toolsState.compressFormat,
+    toolsState.audioAction,
+    toolsState.audioExtractFormat,
+    outputDir,
+  ]);
+
+  useEffect(() => {
+    const onResize = () => {
+      const w = window.innerWidth;
+      setWinWidth(w);
+      if (w >= 960) {
+        setOverlayInspectorOpen(false);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const toggleSidebar = useCallback(() => {
+    if (!ffmpegReady) return;
+    setSidebarOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage error
+      }
+      return next;
+    });
+  }, [ffmpegReady]);
+
+  const toggleInspector = useCallback(() => {
+    if (!ffmpegReady) return;
+    if (window.innerWidth < 960) {
+      setOverlayInspectorOpen((o) => !o);
+    } else {
+      setInspectorOpen((prev) => {
+        const next = !prev;
+        try {
+          localStorage.setItem(INSPECTOR_STORAGE_KEY, String(next));
+        } catch {
+          // Ignore storage error
+        }
+        persistSettings(settings, next);
+        return next;
+      });
+    }
+  }, [ffmpegReady, persistSettings, settings]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "i" || e.key === "I")) {
+        e.preventDefault();
+        toggleInspector();
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "b" || e.key === "B")) {
+        e.preventDefault();
+        toggleSidebar();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [toggleInspector, toggleSidebar]);
+
+  useEffect(() => {
+    if (inTauri) {
+      void tauriSetWindowTheme(settings.theme).catch(() => {});
+    }
+
+    const root = document.documentElement;
+    const apply = (isLight: boolean) => {
+      root.classList.toggle("light", isLight);
+      root.classList.toggle("dark", !isLight);
+    };
+
+    if (settings.theme === "light") {
+      apply(true);
+      return;
+    }
+    if (settings.theme === "dark") {
+      apply(false);
+      return;
+    }
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    apply(mq.matches);
+    const handler = (e: MediaQueryListEvent) => apply(e.matches);
+    mq.addEventListener("change", handler);
+    return () => mq.removeEventListener("change", handler);
+  }, [inTauri, settings.theme]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("reduced-motion", settings.reduceMotion);
+  }, [settings.reduceMotion]);
+
+  const stopTimer = () => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  const stopInstallTimer = () => {
+    if (installTimerRef.current !== null) {
+      window.clearInterval(installTimerRef.current);
+      installTimerRef.current = null;
+    }
+  };
+
+  const startFfmpegInstall = async () => {
+    if (inTauri) {
+      appendLog(
+        "info",
+        `Downloading FFmpeg from ${FFMPEG_RELEASE_META.zipUrl} (HTTPS + SHA-256)...`,
+      );
+      setInstallState({
+        phase: "fetching_checksum",
+        downloadedBytes: 0,
+        totalBytes: FFMPEG_RELEASE_META.downloadSizeBytes,
+        percent: 2,
+      });
+      try {
+        const payload = await tauriInstallFfmpeg();
+        setInstallState(IDLE_INSTALL);
+        applyStartupPayload(payload);
+        appendLog(
+          "success",
+          "FFmpeg installed, verified, and activated (no restart required).",
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.toLowerCase().includes("cancelled")) {
+          setInstallState({
+            phase: "cancelled",
+            downloadedBytes: 0,
+            totalBytes: FFMPEG_RELEASE_META.downloadSizeBytes,
+            percent: 0,
+            errorTitle: "Download cancelled",
+            errorDetail: "Partial download files were removed.",
+          });
+          appendLog("warn", "FFmpeg download cancelled by user; cleaned up partial files.");
+        } else {
+          setInstallState({
+            phase: "error",
+            downloadedBytes: 0,
+            totalBytes: FFMPEG_RELEASE_META.downloadSizeBytes,
+            percent: 0,
+            errorTitle: "FFmpeg installation failed",
+            errorDetail: msg,
+          });
+          appendLog("error", msg);
+        }
+      }
+      return;
+    }
+
+    stopInstallTimer();
+    setInstallState({
+      phase: "fetching_checksum",
+      downloadedBytes: 0,
+      totalBytes: FFMPEG_RELEASE_META.downloadSizeBytes,
+      percent: 4,
+    });
+    let step = 0;
+    installTimerRef.current = window.setInterval(() => {
+      step += 1;
+      if (step >= 2 && step <= 11) {
+        const pct = Math.min(82, (step - 1) * 8);
+        setInstallState({
+          phase: "downloading",
+          downloadedBytes: Math.round(
+            (FFMPEG_RELEASE_META.downloadSizeBytes * pct) / 100,
+          ),
+          totalBytes: FFMPEG_RELEASE_META.downloadSizeBytes,
+          percent: pct,
+        });
+      } else if (step === 12) {
+        setInstallState((prev) => ({
+          ...prev,
+          phase: "verifying",
+          downloadedBytes: FFMPEG_RELEASE_META.downloadSizeBytes,
+          percent: 88,
+        }));
+      } else if (step === 13) {
+        setInstallState((prev) => ({ ...prev, phase: "extracting", percent: 94 }));
+      } else if (step === 14) {
+        setInstallState((prev) => ({ ...prev, phase: "validating", percent: 98 }));
+      } else if (step >= 15) {
+        stopInstallTimer();
+        setInstallState(IDLE_INSTALL);
+        setSettings((prev) => ({
+          ...prev,
+          ffmpegPath: DEFAULT_SETTINGS.ffmpegPath,
+          ffmpegVersion: "9.1-essentials_build-www.gyan.dev",
+          ffmpegSource: "Installed by Video Tool (gyan.dev)",
+          ffprobeFound: true,
+          encoders: FULL_ENCODERS,
+        }));
+      }
+    }, 180);
+  };
+
+  const cancelFfmpegInstall = () => {
+    if (inTauri) {
+      void tauriCancelFfmpegInstall();
+      return;
+    }
+    stopInstallTimer();
+    setInstallState({
+      phase: "cancelled",
+      downloadedBytes: 0,
+      totalBytes: FFMPEG_RELEASE_META.downloadSizeBytes,
+      percent: 0,
+      errorTitle: "Download cancelled",
+      errorDetail: "Removed partial download files.",
+    });
+  };
+
+  const handleChooseManualFfmpeg = async () => {
+    setFfmpegError(null);
+    if (!inTauri) {
+      setSettings({
+        ...DEFAULT_SETTINGS,
+        ffmpegPath: "C:\\ffmpeg\\bin\\ffmpeg.exe",
+        ffmpegSource: "Chosen manually",
+        ffmpegVersion: "9.1",
+      });
+      setInstallState(IDLE_INSTALL);
+      return;
+    }
+    try {
+      const picked = await pickFfmpegExeDialog();
+      if (!picked) return;
+      const payload = await tauriSelectManualFfmpeg(picked);
+      setInstallState(IDLE_INSTALL);
+      applyStartupPayload(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setFfmpegError(msg);
+      appendLog("error", msg);
+    }
+  };
+
+  const handleDetectAgain = async () => {
+    setFfmpegError(null);
+    if (!inTauri) {
+      setSettings((prev) => ({
+        ...prev,
+        ffmpegPath:
+          "C:\\Program Files\\Scoop\\apps\\ffmpeg\\current\\bin\\ffmpeg.exe",
+        ffmpegVersion: "9.1",
+        ffmpegSource: "Scoop",
+        ffprobeFound: true,
+        encoders: FULL_ENCODERS,
+      }));
+      return;
+    }
+    try {
+      const payload = await tauriDetectFfmpeg(true);
+      applyStartupPayload(payload);
+      if (!payload.ffmpeg) {
+        setFfmpegError("No valid ffmpeg.exe + ffprobe.exe pair was found.");
+      }
+    } catch (err) {
+      setFfmpegError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const simulateInstallError = (kind: "checksum" | "offline" | "disk_full") => {
+    stopInstallTimer();
+    if (kind === "checksum") {
+      setInstallState({
+        phase: "error",
+        downloadedBytes: 0,
+        totalBytes: FFMPEG_RELEASE_META.downloadSizeBytes,
+        percent: 0,
+        errorTitle: "SHA-256 checksum mismatch",
+        errorDetail:
+          "Downloaded zip did not match the published gyan.dev SHA-256 hash. The downloaded file was deleted for safety.",
+      });
+    } else if (kind === "offline") {
+      setInstallState({
+        phase: "error",
+        downloadedBytes: 0,
+        totalBytes: FFMPEG_RELEASE_META.downloadSizeBytes,
+        percent: 0,
+        errorTitle: "No internet connection",
+        errorDetail:
+          "Could not reach gyan.dev over HTTPS. Check your connection and retry, or choose an existing FFmpeg manually.",
+      });
+    } else {
+      setInstallState({
+        phase: "error",
+        downloadedBytes: 0,
+        totalBytes: FFMPEG_RELEASE_META.downloadSizeBytes,
+        percent: 0,
+        errorTitle: "Not enough disk space",
+        errorDetail:
+          "Insufficient free space in %LOCALAPPDATA% to extract FFmpeg. Partial files were removed.",
+      });
+    }
+  };
+
+  const runMockExport = (label: string, cmdPreview: string, outputPath: string) => {
+    stopTimer();
+    appendLog("cmd", `> ffmpeg ${cmdPreview}`);
+    setJob({ state: "running", label, progress: 0 });
+    let pct = 0;
+    timerRef.current = window.setInterval(() => {
+      pct += 14;
+      if (pct >= 100) {
+        stopTimer();
+        setJob({
+          state: "success",
+          label: "Saved",
+          progress: 100,
+          outputPath,
+        });
+        setExistingFiles((prev) => {
+          const next = new Set(prev);
+          next.add(outputPath.toLowerCase());
+          return next;
+        });
+        appendLog("success", `Saved: ${outputPath}`);
+      } else {
+        setJob((prev) => ({ ...prev, progress: pct }));
+      }
+    }, 180);
+  };
+
+  const handleCancelJob = () => {
+    if (inTauri) {
+      void tauriCancelJobs();
+      return;
+    }
+    stopTimer();
+    setJob({ state: "cancelled", label: "Cancelled", progress: 0 });
+    appendLog("warn", "FFmpeg process killed by user; removed partial output file.");
+  };
+
+  const updateAppSettings = (patch: Partial<AppSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      persistSettings(next, inspectorOpen);
+      return next;
+    });
+  };
+
+  const cycleTheme = () => {
+    const order: ThemeMode[] = ["dark", "light", "system"];
+    const next = order[(order.indexOf(settings.theme) + 1) % order.length];
+    updateAppSettings({ theme: next });
+  };
+
+  const handleChooseOutputDir = async () => {
+    if (!inTauri) {
+      const demoDir = "F:\\Exports";
+      setOutputDir((prev) => (prev ? "" : demoDir));
+      return;
+    }
+    const picked = await pickOutputFolderDialog();
+    if (picked) {
+      setOutputDir(picked);
+      updateAppSettings({ defaultOutputDir: picked });
+      appendLog("info", `Save folder set to: ${picked}`);
+    }
+  };
+
+  const handleResetOutputDir = () => {
+    setOutputDir("");
+    if (inTauri) {
+      updateAppSettings({ defaultOutputDir: "" });
+    }
+  };
+
+  const handleBrowseTrimVideo = async () => {
+    if (!inTauri) {
+      await loadTrimFile("");
+      return;
+    }
+    const picked = await pickSingleMediaFileDialog();
+    if (picked) {
+      await loadTrimFile(picked);
+    }
+  };
+
+  const handleBrowseToolsVideo = async () => {
+    if (!inTauri) {
+      await loadToolsFile("");
+      return;
+    }
+    const picked = await pickSingleMediaFileDialog();
+    if (picked) {
+      await loadToolsFile(picked);
+    }
+  };
+
+  const handlePickCoverImage = async (target: "trim" | "convert") => {
+    if (!inTauri) {
+      const mockCover: CoverConfig = {
+        imagePath: "C:\\Images\\cover.png",
+        imagePreviewUrl: null,
+        mode: "attach",
+        durationSec: 1.5,
+      };
+      if (target === "trim") {
+        setTrimState((prev) => ({
+          ...prev,
+          cover: prev.cover
+            ? {
+                ...prev.cover,
+                imagePath: mockCover.imagePath,
+                imagePreviewUrl: mockCover.imagePreviewUrl,
+              }
+            : mockCover,
+        }));
+      } else {
+        setConvertState((prev) => ({
+          ...prev,
+          cover: prev.cover
+            ? {
+                ...prev.cover,
+                imagePath: mockCover.imagePath,
+                imagePreviewUrl: mockCover.imagePreviewUrl,
+              }
+            : mockCover,
+        }));
+      }
+      return;
+    }
+    const picked = await pickImageFileDialog();
+    if (!picked) return;
+    const imagePreviewUrl = await tauriConvertFileSrc(picked).catch(() => null);
+    if (target === "trim") {
+      setTrimState((prev) => ({
+        ...prev,
+        cover: {
+          imagePath: picked,
+          imagePreviewUrl,
+          mode: prev.cover?.mode ?? "attach",
+          durationSec: prev.cover?.durationSec ?? 1.5,
+        },
+      }));
+    } else {
+      setConvertState((prev) => ({
+        ...prev,
+        cover: {
+          imagePath: picked,
+          imagePreviewUrl,
+          mode: prev.cover?.mode ?? "attach",
+          durationSec: prev.cover?.durationSec ?? 1.5,
+        },
+      }));
+    }
+  };
+
+  const handleSaveTrimFrame = async (timestamp: number) => {
+    const active = trimState.video ?? trimState.workingVideo;
+    if (!active || busy) return;
+    const stem = `${active.stem}_frame_${Math.max(0, Math.round(timestamp * 1000))}`;
+    if (!inTauri) {
+      const out = resolveOutputPath(
+        outputDir || active.folder,
+        stem,
+        "png",
+        existingFiles,
+      ).fullPath;
+      runMockExport("Saving frame…", `-ss ${timestamp.toFixed(3)} -i "${active.path}" -frames:v 1 "${out}"`, out);
+      return;
+    }
+    if (!settings.ffmpegPath) return;
+    try {
+      const savedPath = await tauriSaveFrame({
+        ffmpegPath: settings.ffmpegPath,
+        inputPath: trimState.video?.path ?? active.path,
+        timestamp,
+        outputStem: stem,
+        outputDir,
+      });
+      setJob({
+        state: "success",
+        label: "Frame saved",
+        progress: 100,
+        outputPath: savedPath,
+        outputCount: 1,
+      });
+      appendLog("success", `Saved PNG frame: ${savedPath}`);
+    } catch (err) {
+      appendLog("error", `Could not save frame: ${String(err)}`);
+    }
+  };
+
+  const handleBrowseConvertFiles = async () => {
+    if (!inTauri) {
+      await addConvertPaths([]);
+      return;
+    }
+    const files = await pickMediaFilesDialog();
+    if (files.length > 0) {
+      await addConvertPaths(files);
+    }
+  };
+
+  const handleBrowseJoinClips = async () => {
+    if (!inTauri) {
+      await addJoinPaths([]);
+      return;
+    }
+    const files = await pickMediaFilesDialog();
+    if (files.length > 0) {
+      await addJoinPaths(files);
+    }
+  };
+
+  const startRealJoinExport = (allowReencode: boolean) => {
+    const { clips, format, outputStem } = joinState;
+    setJob({
+      state: "running",
+      label: allowReencode
+        ? `Re-encoding & joining ${clips.length} clips…`
+        : `Joining ${clips.length} clips…`,
+      progress: 0,
+    });
+    void tauriStartJoin({
+      ffmpegPath: settings.ffmpegPath,
+      ffprobePath,
+      encoders: settings.encoders,
+      inputPaths: clips.map((c) => c.path),
+      ext: format,
+      allowReencode,
+      outputStem: outputStem || "joined",
+      outputDir,
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      setJob({
+        state: "error",
+        label: "Failed",
+        progress: 0,
+        errorMessage: msg,
+      });
+      appendLog("error", msg);
+    });
+  };
+
+  const handleOpenLosslessCut = async () => {
+    if (!settings.losslessCutPath) return;
+    if (!inTauri) {
+      appendLog(
+        "info",
+        `[Preview] Would open LosslessCut: ${settings.losslessCutPath}`,
+      );
+      return;
+    }
+    try {
+      await tauriOpenLosslessCut(
+        settings.losslessCutPath,
+        trimState.video?.path ?? null,
+      );
+      appendLog("info", "Opened video in LosslessCut.");
+    } catch (err) {
+      appendLog("error", `Failed to open LosslessCut: ${String(err)}`);
+    }
+  };
+
+  const handleShowInFolder = async (path: string) => {
+    if (!inTauri) {
+      appendLog("info", `[Preview] Would reveal in Explorer: ${path}`);
+      return;
+    }
+    try {
+      await tauriShowInFolder(path);
+    } catch (err) {
+      appendLog("error", `Could not open folder: ${String(err)}`);
+    }
+  };
+
+  const handleRenameOutput = async (oldPath: string, newStem: string) => {
+    if (!inTauri) {
+      const idx = Math.max(oldPath.lastIndexOf("\\"), oldPath.lastIndexOf("/"));
+      const folder = idx >= 0 ? oldPath.slice(0, idx) : "";
+      const fileName = idx >= 0 ? oldPath.slice(idx + 1) : oldPath;
+      const dot = fileName.lastIndexOf(".");
+      const ext = dot > 0 ? fileName.slice(dot + 1) : "mkv";
+      const resolved = resolveOutputPath(folder, newStem, ext, existingFiles);
+      setExistingFiles((prev) => {
+        const next = new Set(prev);
+        next.delete(oldPath.toLowerCase());
+        next.add(resolved.fullPath.toLowerCase());
+        return next;
+      });
+      setJob((prev) => ({ ...prev, outputPath: resolved.fullPath }));
+      appendLog("success", `Renamed output to: ${resolved.fullPath}`);
+      return;
+    }
+
+    const newPath = await tauriRenameOutput(oldPath, newStem);
+    setJob((prev) => ({ ...prev, outputPath: newPath }));
+    appendLog("success", `Renamed output to: ${newPath}`);
+  };
+
+  const exportConfig = (() => {
+    if (activeTab === "trim") {
+      const {
+        video,
+        workingVideo,
+        workingRaw,
+        startTime,
+        endTime,
+        multiCut,
+        segments,
+        exportMode,
+        format,
+        exact,
+        outputStem,
+      } = trimState;
+      const activeMedia = workingVideo ?? video;
+      if (!activeMedia) {
+        return {
+          title: "Trim Export",
+          summary: "No video loaded",
+          label: "Export Trim",
+          icon: <Scissors className="w-4 h-4" />,
+          disabled: true,
+          disabledReason: "Load a video first",
+          onExport: () => {},
+        };
+      }
+      const keptSegments = multiCut
+        ? getKeptSegments(segments)
+        : endTime > startTime
+          ? [{ id: "single", start: startTime, end: endTime, keep: true }]
+          : [];
+      const totalKept = multiCut
+        ? getTotalKeptDuration(segments)
+        : Math.max(0, endTime - startTime);
+      const isMulti = multiCut && keptSegments.length >= 2;
+      const problems = exact ? [] : copyProblems(activeMedia, format);
+      const reencodeUnsupported = getReencodeUnsupportedReason(format, settings.encoders);
+      const nameError = validateWindowsFilename(outputStem);
+      const targetFolder = outputDir || video?.folder || activeMedia.folder;
+      const stemPreview =
+        isMulti && exportMode === "separate"
+          ? `${outputStem || "output"}_part1`
+          : outputStem || "output";
+      const resolved =
+        resolvedTrimPath ??
+        resolveOutputPath(targetFolder, stemPreview, format, existingFiles);
+      const segmentError =
+        keptSegments.length === 0 ? "Keep at least one segment to export" : null;
+      const disabled =
+        problems.length > 0 ||
+        Boolean(exact && reencodeUnsupported) ||
+        Boolean(nameError) ||
+        Boolean(trimTimeError) ||
+        Boolean(segmentError) ||
+        (inTauri && !workingRaw);
+      const modeSummary = isMulti
+        ? `${keptSegments.length} segments (${exportMode === "merge" ? "Merged" : "Separate"})`
+        : exact
+          ? "Frame-accurate"
+          : "Lossless";
+      return {
+        title: "Trim Export",
+        summary: `${format.toUpperCase()} · ${modeSummary} · ${fmtTime(totalKept)}`,
+        label: isMulti
+          ? exportMode === "merge"
+            ? `Merge ${keptSegments.length} Parts`
+            : `Export ${keptSegments.length} Parts`
+          : "Export Trim",
+        icon: <Scissors className="w-4 h-4" />,
+        disabled,
+        disabledReason:
+          segmentError || problems[0] || nameError || trimTimeError || undefined,
+        onExport: () => {
+          if (inTauri && workingRaw && video) {
+            setJob({
+              state: "running",
+              label: isMulti
+                ? exportMode === "merge"
+                  ? `Merging ${keptSegments.length} segments…`
+                  : `Exporting ${keptSegments.length} parts…`
+                : "Trimming…",
+              progress: 0,
+            });
+            void tauriStartTrimSegments({
+              ffmpegPath: settings.ffmpegPath,
+              encoders: settings.encoders,
+              originalPath: video.path,
+              working: workingRaw as ProbedMediaPayload,
+              segments: keptSegments.map((s) => ({ start: s.start, end: s.end })),
+              merge: exportMode === "merge",
+              ext: format,
+              exact,
+              outputStem,
+              outputDir,
+              cover: toCoverPayload(trimState.cover),
+            }).catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              setJob({
+                state: "error",
+                label: "Failed",
+                progress: 0,
+                errorMessage: msg,
+              });
+              appendLog("error", msg);
+            });
+            return;
+          }
+
+          const first = keptSegments[0] ?? { start: startTime, end: endTime };
+          const dur = (first.end - first.start).toFixed(3);
+          const args = isMulti
+            ? `-f concat -safe 0 -i list.txt -c copy "${resolved.fullPath}"`
+            : exact
+              ? `-ss ${first.start.toFixed(3)} -i "${activeMedia.path}" -t ${dur} -vf scale=trunc(iw/2)*2:trunc(ih/2)*2 -c:v libx264 "${resolved.fullPath}"`
+              : `-ss ${first.start.toFixed(3)} -i "${activeMedia.path}" -t ${dur} -map 0 -c copy -avoid_negative_ts make_zero "${resolved.fullPath}"`;
+          runMockExport(
+            isMulti
+              ? `Trimming ${keptSegments.length} segments (${format.toUpperCase()})`
+              : `Trimming (${format.toUpperCase()})`,
+            args,
+            resolved.fullPath,
+          );
+        },
+      };
+    }
+
+    if (activeTab === "convert") {
+      const { items, format, reencode } = convertState;
+      const reencodeUnsupported = getReencodeUnsupportedReason(format, settings.encoders);
+      const effectiveReencode = reencode && !reencodeUnsupported;
+      const taken = new Set<string>(existingFiles);
+      const validItems = items.filter((item) => {
+        const a = firstStream(item.media, "audio");
+        const problems = effectiveReencode ? [] : copyProblems(item.media, format);
+        const noAudioForMp3 = format === "mp3" && !a;
+        const nameErr = validateWindowsFilename(item.outputStem);
+        const folder = outputDir || item.media.folder;
+        const res =
+          resolvedConvertMap[item.id] ??
+          resolveOutputPath(folder, item.outputStem || "output", format, taken);
+        taken.add(res.fullPath.toLowerCase());
+        return problems.length === 0 && !noAudioForMp3 && !nameErr;
+      });
+      return {
+        title: "Convert Inspector",
+        summary: `${validItems.length}/${items.length} ready · ${format.toUpperCase()} (${effectiveReencode ? "Re-encode" : "Lossless"})`,
+        label:
+          validItems.length > 0
+            ? `Convert ${validItems.length} file${validItems.length > 1 ? "s" : ""}`
+            : "Convert",
+        icon: <ArrowLeftRight className="w-4 h-4" />,
+        disabled: validItems.length === 0,
+        disabledReason:
+          items.length === 0
+            ? "Add files first"
+            : "No convertible files with current settings",
+        onExport: () => {
+          if (inTauri) {
+            setJob({ state: "running", label: "Starting Convert…", progress: 0 });
+            void tauriStartConvert({
+              ffmpegPath: settings.ffmpegPath,
+              ffprobePath,
+              encoders: settings.encoders,
+              items: items.map((item) => ({
+                inputPath: item.media.path,
+                outputStem: item.outputStem,
+                outputDir,
+              })),
+              ext: format,
+              reencode: effectiveReencode,
+              cover: toCoverPayload(convertState.cover),
+            }).catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              setJob({
+                state: "error",
+                label: "Failed",
+                progress: 0,
+                errorMessage: msg,
+              });
+              appendLog("error", msg);
+            });
+            return;
+          }
+
+          const first = validItems[0];
+          if (!first) return;
+          const folder = outputDir || first.media.folder;
+          const out = resolveOutputPath(
+            folder,
+            first.outputStem || "output",
+            format,
+            existingFiles,
+          ).fullPath;
+          const cmd = effectiveReencode
+            ? `-i "${first.media.path}" -vf scale=trunc(iw/2)*2:trunc(ih/2)*2 -c:v libx264 -c:a aac "${out}"`
+            : `-i "${first.media.path}" -map 0 -c copy "${out}"`;
+          runMockExport(`Converting ${validItems.length} file(s)`, cmd, out);
+        },
+      };
+    }
+
+    if (activeTab === "tools") {
+      const {
+        video,
+        subMode,
+        compressPreset,
+        targetSizeMb,
+        maxHeight,
+        compressFormat,
+        gifStart,
+        gifEnd,
+        gifFps,
+        gifWidth,
+        audioAction,
+        audioExtractFormat,
+        outputStem,
+      } = toolsState;
+      const ext = getToolsOutputExt(toolsState);
+      if (!video) {
+        return {
+          title: "Tools Inspector",
+          summary: "No file loaded",
+          label: "Export",
+          icon: <Wrench className="w-4 h-4" />,
+          disabled: true,
+          disabledReason: "Load a file first",
+          onExport: () => {},
+        };
+      }
+      const hasVideo = Boolean(firstStream(video, "video"));
+      const hasAudio = Boolean(firstStream(video, "audio"));
+      const nameError = validateWindowsFilename(outputStem);
+      const reencodeUnsupported =
+        subMode === "compress"
+          ? getReencodeUnsupportedReason(compressFormat, settings.encoders)
+          : null;
+      const toolError =
+        (subMode === "compress" || subMode === "gif") && !hasVideo
+          ? "Selected file has no video stream"
+          : subMode === "gif" && gifEnd <= gifStart
+            ? "GIF end time must be after start time"
+            : subMode === "audio" && audioAction === "extract" && !hasAudio
+              ? "Selected file has no audio stream"
+              : null;
+      const resolved =
+        resolvedToolsPath ??
+        resolveOutputPath(
+          outputDir || video.folder,
+          outputStem || "output",
+          ext,
+          existingFiles,
+        );
+      const actionLabel =
+        subMode === "gif"
+          ? "Export GIF"
+          : subMode === "audio"
+            ? audioAction === "extract"
+              ? `Extract ${audioExtractFormat.toUpperCase()}`
+              : "Remove Audio"
+            : "Compress Video";
+      return {
+        title: "Tools Inspector",
+        summary: `${actionLabel} · ${ext.toUpperCase()}`,
+        label: actionLabel,
+        icon: <Wrench className="w-4 h-4" />,
+        disabled: Boolean(nameError || reencodeUnsupported || toolError),
+        disabledReason: toolError || reencodeUnsupported || nameError || undefined,
+        onExport: () => {
+          if (inTauri) {
+            setJob({ state: "running", label: `${actionLabel}…`, progress: 0 });
+            const handleErr = (err: unknown) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              setJob({
+                state: "error",
+                label: "Failed",
+                progress: 0,
+                errorMessage: msg,
+              });
+              appendLog("error", msg);
+            };
+            if (subMode === "compress") {
+              void tauriStartCompress({
+                ffmpegPath: settings.ffmpegPath,
+                ffprobePath,
+                encoders: settings.encoders,
+                inputPath: video.path,
+                preset: compressPreset,
+                targetSizeMb,
+                maxHeight,
+                ext: compressFormat,
+                outputStem: outputStem || `${video.stem}_compressed`,
+                outputDir,
+                durationSec: video.duration,
+              }).catch(handleErr);
+            } else if (subMode === "gif") {
+              void tauriStartGif({
+                ffmpegPath: settings.ffmpegPath,
+                ffprobePath,
+                inputPath: video.path,
+                start: gifStart,
+                end: gifEnd,
+                fps: gifFps,
+                width: gifWidth,
+                outputStem: outputStem || `${video.stem}_clip`,
+                outputDir,
+              }).catch(handleErr);
+            } else {
+              void tauriStartAudioTool({
+                ffmpegPath: settings.ffmpegPath,
+                ffprobePath,
+                encoders: settings.encoders,
+                inputPath: video.path,
+                action: audioAction,
+                extractFormat: audioExtractFormat,
+                outputStem: outputStem || `${video.stem}_audio`,
+                outputDir,
+              }).catch(handleErr);
+            }
+            return;
+          }
+          runMockExport(
+            `${actionLabel} (${ext.toUpperCase()})`,
+            `-i "${video.path}" "${resolved.fullPath}"`,
+            resolved.fullPath,
+          );
+        },
+      };
+    }
+
+    const { clips, format, outputStem } = joinState;
+    const { mismatches } = analyzeJoin(clips);
+    const containerProblems = clips[0] ? copyProblems(clips[0], format) : [];
+    const needsReencode = mismatches.length > 0 || containerProblems.length > 0;
+    const reencodeUnsupported = needsReencode
+      ? getReencodeUnsupportedReason(format, settings.encoders)
+      : null;
+    const nameError = validateWindowsFilename(outputStem);
+    const targetFolder = outputDir || clips[0]?.folder || "F:\\Clips";
+    const resolved =
+      resolvedJoinPath ??
+      resolveOutputPath(targetFolder, outputStem || "joined", format, existingFiles);
+    return {
+      title: "Join Inspector",
+      summary:
+        clips.length < 2
+          ? "Add 2+ clips"
+          : needsReencode
+            ? `${clips.length} clips · Mismatch (re-encode prompt)`
+            : `${clips.length} clips · Lossless concat ready`,
+      label: needsReencode ? "Join (Ask to Re-encode)…" : "Join Losslessly",
+      icon: <Combine className="w-4 h-4" />,
+      disabled:
+        clips.length < 2 || Boolean(nameError) || Boolean(reencodeUnsupported),
+      disabledReason: reencodeUnsupported || nameError || undefined,
+      onExport: () => {
+        if (needsReencode) {
+          setJoinConfirmOpen(true);
+        } else if (inTauri) {
+          startRealJoinExport(false);
+        } else {
+          runMockExport(
+            `Joining ${clips.length} clips (${format.toUpperCase()})`,
+            `-f concat -safe 0 -i list.txt -c copy "${resolved.fullPath}"`,
+            resolved.fullPath,
+          );
+        }
+      },
+    };
+  })();
+
+  const isLimitedEncoders = settings.encoders.length === LIMITED_ENCODERS.length;
+
+  const activeSubtitle = startupLoading
+    ? "Checking FFmpeg…"
+    : !ffmpegReady
+      ? "Setup required"
+      : activeTab === "trim"
+        ? trimState.video?.fileName ?? "No video loaded"
+        : activeTab === "convert"
+          ? `${convertState.items.length} file${convertState.items.length === 1 ? "" : "s"} queued`
+          : activeTab === "tools"
+            ? toolsState.video?.fileName ?? "Compress, GIF & Audio"
+            : `${joinState.clips.length} clip${joinState.clips.length === 1 ? "" : "s"} in order`;
+
+  return (
+    <div
+      onDragEnter={(e) => {
+        if (!busy && e.dataTransfer.types.includes("Files")) {
+          setDraggingOver(true);
+        }
+      }}
+      onDragOver={(e) => e.preventDefault()}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDraggingOver(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDraggingOver(false);
+        if (busy) return;
+        const files = Array.from(e.dataTransfer.files);
+        if (files.length === 0) return;
+        const paths = files.map((f) => registerBrowserFile(f));
+        if (activeTab === "trim") {
+          void loadTrimFile(paths[0]);
+        } else if (activeTab === "join") {
+          void addJoinPaths(paths);
+        } else if (activeTab === "tools") {
+          void loadToolsFile(paths[0]);
+        } else {
+          void addConvertPaths(paths);
+        }
+      }}
+      className="relative h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-window)] text-[var(--text-primary)] rounded-none"
+    >
+      {/* Unified Custom Title Bar */}
+      <TitleBar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        subtitle={activeSubtitle}
+        theme={settings.theme}
+        onCycleTheme={cycleTheme}
+        showLosslessCut={ffmpegReady && Boolean(settings.losslessCutPath)}
+        onOpenLosslessCut={() => void handleOpenLosslessCut()}
+        onOpenSettings={() => {
+          setFfmpegError(null);
+          setSettingsOpen(true);
+        }}
+        logOpen={logOpen}
+        logCount={logs.length}
+        onToggleLog={() => setLogOpen((o) => !o)}
+        outputDir={outputDir}
+        onChooseOutputDir={() => void handleChooseOutputDir()}
+        showSidebarToggle={ffmpegReady}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={toggleSidebar}
+        showInspectorToggle={ffmpegReady}
+        inspectorOpen={effectiveInspectorOpen}
+        onToggleInspector={toggleInspector}
+      />
+
+      {/* Non-blocking FFmpeg.wasm loading / error banner */}
+      {(wasmStatus.loading || wasmStatus.error) && (
+        <div
+          className={`shrink-0 px-3 py-1.5 text-[11.5px] font-medium flex items-center justify-between gap-2 border-b ${
+            wasmStatus.error
+              ? "bg-[var(--danger-soft)] border-[var(--danger)]/30 text-[var(--danger)]"
+              : "bg-[var(--accent-soft)] border-[var(--accent)]/25 text-[var(--accent)]"
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {wasmStatus.loading && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+            <span className="truncate">
+              {wasmStatus.error
+                ? `FFmpeg.wasm failed to load: ${wasmStatus.error}`
+                : "Loading FFmpeg.wasm in background… You can load files now."}
+            </span>
+          </div>
+          {wasmStatus.error && (
+            <button
+              type="button"
+              onClick={() => void ensureFfmpegLoaded().catch(() => {})}
+              className="px-2 py-0.5 rounded bg-[var(--danger)] text-white text-[11px] font-semibold cursor-pointer shrink-0"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* 3-Pane Body */}
+      <div className="relative flex-1 min-h-0 flex">
+        {(sidebarOpen || startupLoading || !ffmpegReady) && (
+          <Sidebar
+            activeTab={activeTab}
+            onSelectTab={setActiveTab}
+            settings={settings}
+            onOpenSettings={() => {
+              setFfmpegError(null);
+              setSettingsOpen(true);
+            }}
+            convertCount={convertState.items.length}
+            joinCount={joinState.clips.length}
+            hasTrimVideo={Boolean(trimState.video)}
+            hasToolsVideo={Boolean(toolsState.video)}
+            collapsed={sidebarCollapsed}
+            setupActive={startupLoading || !ffmpegReady}
+          />
+        )}
+
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-[var(--bg-window)]">
+          <div className="relative flex-1 min-w-0 min-h-0 flex">
+            <main className="flex-1 min-w-0 min-h-0 flex flex-col">
+              {startupLoading ? (
+                <div className="flex-1 flex flex-col items-center justify-center gap-3 text-[13px] text-[var(--text-secondary)]">
+                  <Loader2 className="w-6 h-6 text-[var(--accent)] animate-spin" />
+                  <span>Detecting FFmpeg installation…</span>
+                </div>
+              ) : !ffmpegReady ? (
+                <SetupScreen
+                  installState={installState}
+                  onInstall={() => void startFfmpegInstall()}
+                  onCancelInstall={cancelFfmpegInstall}
+                  onRetryInstall={() => void startFfmpegInstall()}
+                  onChooseManual={() => void handleChooseManualFfmpeg()}
+                  onSimulateError={simulateInstallError}
+                  onSimulateAlreadyInstalled={() => {
+                    setInstallState(IDLE_INSTALL);
+                    setSettings(DEFAULT_SETTINGS);
+                  }}
+                />
+              ) : (
+                <>
+                  {activeTab === "trim" && (
+                    <TrimView
+                      state={trimState}
+                      onChange={(patch) =>
+                        setTrimState((prev) => ({ ...prev, ...patch }))
+                      }
+                      onBrowseVideo={() => void handleBrowseTrimVideo()}
+                      onClearVideo={() => {
+                        trimGenRef.current += 1;
+                        if (inTauri) void tauriClearTrimPrep();
+                        setTrimState({
+                          ...EMPTY_TRIM_STATE,
+                          format: trimState.format,
+                          exact: trimState.exact,
+                          showWaveform: trimState.showWaveform,
+                          playbackSpeed: trimState.playbackSpeed,
+                          cover: trimState.cover,
+                        });
+                        setTrimTimeError(null);
+                      }}
+                      onSaveFrame={(ts) => void handleSaveTrimFrame(ts)}
+                      onRequestProxyFallback={() => void handleTrimProxyFallback()}
+                      showLosslessCut={Boolean(settings.losslessCutPath)}
+                      onOpenLosslessCut={() => void handleOpenLosslessCut()}
+                      recentFiles={recentFiles}
+                      onOpenRecent={handleOpenRecent}
+                      busy={busy}
+                      timeError={trimTimeError}
+                      onTimeErrorChange={setTrimTimeError}
+                      isLiveTauri={inTauri}
+                    />
+                  )}
+
+                  {activeTab === "convert" && (
+                    <ConvertView
+                      state={convertState}
+                      onChange={(patch) =>
+                        setConvertState((prev) => ({ ...prev, ...patch }))
+                      }
+                      onAddMockFiles={() => void handleBrowseConvertFiles()}
+                      onFocusItem={(id) =>
+                        setConvertState((prev) => ({ ...prev, focusedId: id }))
+                      }
+                      onToggleSelect={(id) =>
+                        setConvertState((prev) => ({
+                          ...prev,
+                          items: prev.items.map((item) =>
+                            item.id === id
+                              ? { ...item, selected: !item.selected }
+                              : item,
+                          ),
+                        }))
+                      }
+                      onRemoveItem={(id) =>
+                        setConvertState((prev) => {
+                          const nextItems = prev.items.filter((i) => i.id !== id);
+                          const nextFocused =
+                            prev.focusedId === id
+                              ? nextItems[0]?.id ?? null
+                              : prev.focusedId;
+                          return {
+                            ...prev,
+                            items: nextItems,
+                            focusedId: nextFocused,
+                          };
+                        })
+                      }
+                      onRemoveSelected={() =>
+                        setConvertState((prev) => {
+                          const nextItems = prev.items.filter((i) => !i.selected);
+                          const stillExists = nextItems.some(
+                            (i) => i.id === prev.focusedId,
+                          );
+                          return {
+                            ...prev,
+                            items: nextItems,
+                            focusedId: stillExists
+                              ? prev.focusedId
+                              : nextItems[0]?.id ?? null,
+                          };
+                        })
+                      }
+                      onClear={() =>
+                        setConvertState((prev) => ({
+                          ...prev,
+                          items: [],
+                          focusedId: null,
+                        }))
+                      }
+                      outputDir={outputDir}
+                      existingFiles={existingFiles}
+                      resolvedMap={resolvedConvertMap}
+                      recentFiles={recentFiles}
+                      onOpenRecent={handleOpenRecent}
+                      busy={busy}
+                    />
+                  )}
+
+                  {activeTab === "join" && (
+                    <JoinView
+                      state={joinState}
+                      isLiveTauri={inTauri}
+                      onBrowseClips={() => void handleBrowseJoinClips()}
+                      onSwitchPreset={(mode) => {
+                        const nextClips =
+                          mode === "matching"
+                            ? MOCK_JOIN_MATCHING
+                            : MOCK_JOIN_MISMATCHED;
+                        setJoinState((prev) => ({
+                          ...prev,
+                          presetMode: mode,
+                          clips: nextClips,
+                          outputStem: `${nextClips[0].stem}_joined`,
+                        }));
+                      }}
+                      onReorderClips={(from, to) =>
+                        setJoinState((prev) => {
+                          const next = [...prev.clips];
+                          const [moved] = next.splice(from, 1);
+                          next.splice(to, 0, moved);
+                          return { ...prev, clips: next };
+                        })
+                      }
+                      onRemoveClip={(id) =>
+                        setJoinState((prev) => ({
+                          ...prev,
+                          clips: prev.clips.filter((c) => c.id !== id),
+                        }))
+                      }
+                      onClear={() =>
+                        setJoinState((prev) => ({ ...prev, clips: [] }))
+                      }
+                      recentFiles={recentFiles}
+                      onOpenRecent={handleOpenRecent}
+                      busy={busy}
+                    />
+                  )}
+
+                  {activeTab === "tools" && (
+                    <ToolsView
+                      state={toolsState}
+                      onChange={(patch) => {
+                        setToolsState((prev) => {
+                          const next = { ...prev, ...patch };
+                          if (
+                            patch.compressFormat &&
+                            patch.compressFormat !== prev.compressFormat
+                          ) {
+                            persistSettings(settings, inspectorOpen, {
+                              lastToolsFormat: patch.compressFormat,
+                            });
+                          }
+                          return next;
+                        });
+                      }}
+                      onBrowseVideo={() => void handleBrowseToolsVideo()}
+                      onClearVideo={() =>
+                        setToolsState({
+                          ...EMPTY_TOOLS_STATE,
+                          compressFormat: toolsState.compressFormat,
+                          audioExtractFormat: toolsState.audioExtractFormat,
+                        })
+                      }
+                      recentFiles={recentFiles}
+                      onOpenRecent={handleOpenRecent}
+                      busy={busy}
+                      isLiveTauri={inTauri}
+                    />
+                  )}
+                </>
+              )}
+            </main>
+
+            {/* Right Inspector */}
+            {!startupLoading && ffmpegReady && (
+              <InspectorPanel
+                title={exportConfig.title}
+                open={effectiveInspectorOpen}
+                overlay={inspectorOverlayMode}
+                onClose={toggleInspector}
+                job={job}
+                onCancelJob={handleCancelJob}
+                onDismissJob={() =>
+                  setJob({ state: "idle", label: "Ready", progress: 0 })
+                }
+                onOpenRename={() => setRenameOpen(true)}
+                onShowInFolder={(p) => void handleShowInFolder(p)}
+                exportLabel={exportConfig.label}
+                exportIcon={exportConfig.icon}
+                exportDisabled={exportConfig.disabled}
+                exportDisabledReason={exportConfig.disabledReason}
+                onExport={exportConfig.onExport}
+              >
+                {activeTab === "trim" && (
+                  <TrimInspector
+                    state={trimState}
+                    onChange={(patch) => {
+                      setTrimState((prev) => {
+                        const next = { ...prev, ...patch };
+                        if (patch.format && patch.format !== prev.format) {
+                          persistSettings(settings, inspectorOpen, {
+                            lastTrimFormat: patch.format,
+                          });
+                        }
+                        return next;
+                      });
+                    }}
+                    outputDir={outputDir}
+                    onChooseOutputDir={() => void handleChooseOutputDir()}
+                    onResetOutputDir={handleResetOutputDir}
+                    onPickCoverImage={() => void handlePickCoverImage("trim")}
+                    existingFiles={existingFiles}
+                    resolvedOverride={resolvedTrimPath}
+                    encoders={settings.encoders}
+                    busy={busy}
+                  />
+                )}
+
+                {activeTab === "convert" && (
+                  <ConvertInspector
+                    state={convertState}
+                    onChange={(patch) => {
+                      setConvertState((prev) => {
+                        const next = { ...prev, ...patch };
+                        if (patch.format && patch.format !== prev.format) {
+                          persistSettings(settings, inspectorOpen, {
+                            lastConvertFormat: patch.format,
+                          });
+                        }
+                        return next;
+                      });
+                    }}
+                    onUpdateItemStem={(id, stem) =>
+                      setConvertState((prev) => ({
+                        ...prev,
+                        items: prev.items.map((item) =>
+                          item.id === id ? { ...item, outputStem: stem } : item,
+                        ),
+                      }))
+                    }
+                    onApplyBatchPattern={(pattern) => {
+                      setConvertState((prev) => ({
+                        ...prev,
+                        items: prev.items.map((item, idx) => ({
+                          ...item,
+                          outputStem: applyBatchPattern(pattern, item.media.stem, idx),
+                        })),
+                      }));
+                      appendLog("info", `Applied batch rename pattern "${pattern}"`);
+                    }}
+                    onPickCoverImage={() => void handlePickCoverImage("convert")}
+                    outputDir={outputDir}
+                    onChooseOutputDir={() => void handleChooseOutputDir()}
+                    onResetOutputDir={handleResetOutputDir}
+                    existingFiles={existingFiles}
+                    resolvedMap={resolvedConvertMap}
+                    encoders={settings.encoders}
+                    busy={busy}
+                  />
+                )}
+
+                {activeTab === "join" && (
+                  <JoinInspector
+                    state={joinState}
+                    onChange={(patch) => {
+                      setJoinState((prev) => {
+                        const next = { ...prev, ...patch };
+                        if (patch.format && patch.format !== prev.format) {
+                          persistSettings(settings, inspectorOpen, {
+                            lastJoinFormat: patch.format,
+                          });
+                        }
+                        return next;
+                      });
+                    }}
+                    outputDir={outputDir}
+                    onChooseOutputDir={() => void handleChooseOutputDir()}
+                    onResetOutputDir={handleResetOutputDir}
+                    existingFiles={existingFiles}
+                    resolvedOverride={resolvedJoinPath}
+                    encoders={settings.encoders}
+                    busy={busy}
+                    confirmSheetOpen={joinConfirmOpen}
+                    onCloseConfirmSheet={() => setJoinConfirmOpen(false)}
+                    onConfirmReencodeJoin={() => {
+                      setJoinConfirmOpen(false);
+                      if (inTauri) {
+                        startRealJoinExport(true);
+                        return;
+                      }
+                      const targetFolder =
+                        outputDir || joinState.clips[0]?.folder || "F:\\Clips";
+                      const out = resolveOutputPath(
+                        targetFolder,
+                        joinState.outputStem || "joined",
+                        joinState.format,
+                        existingFiles,
+                      ).fullPath;
+                      runMockExport(
+                        `Joining ${joinState.clips.length} clips (${joinState.format.toUpperCase()})`,
+                        `-i "${joinState.clips[0]?.path}" -i ... -filter_complex concat=n=${joinState.clips.length}:v=1:a=1 -c:v libx264 "${out}"`,
+                        out,
+                      );
+                    }}
+                  />
+                )}
+
+                {activeTab === "tools" && (
+                  <ToolsInspector
+                    state={toolsState}
+                    onChange={(patch) =>
+                      setToolsState((prev) => ({ ...prev, ...patch }))
+                    }
+                    outputDir={outputDir}
+                    onChooseOutputDir={() => void handleChooseOutputDir()}
+                    onResetOutputDir={handleResetOutputDir}
+                    existingFiles={existingFiles}
+                    resolvedOverride={resolvedToolsPath}
+                    busy={busy}
+                  />
+                )}
+              </InspectorPanel>
+            )}
+          </div>
+
+          {/* Slim Bottom Action Bar */}
+          {!startupLoading && ffmpegReady && !effectiveInspectorOpen && (
+            <SlimBottomBar
+              summary={exportConfig.summary}
+              job={job}
+              onCancelJob={handleCancelJob}
+              onDismissJob={() =>
+                setJob({ state: "idle", label: "Ready", progress: 0 })
+              }
+              onOpenRename={() => setRenameOpen(true)}
+              onShowInFolder={(p) => void handleShowInFolder(p)}
+              onOpenInspector={toggleInspector}
+              exportLabel={exportConfig.label}
+              exportIcon={exportConfig.icon}
+              exportDisabled={exportConfig.disabled}
+              exportDisabledReason={exportConfig.disabledReason}
+              onExport={exportConfig.onExport}
+            />
+          )}
+
+          {/* Collapsible FFmpeg Log Drawer */}
+          <LogDrawer
+            logOpen={logOpen}
+            onToggleLog={() => setLogOpen((o) => !o)}
+            logs={logs}
+            onClearLogs={() => setLogs([])}
+          />
+        </div>
+      </div>
+
+      {/* Post-Export Rename Sheet */}
+      <RenameSheet
+        open={renameOpen}
+        outputPath={job.outputPath}
+        existingFiles={existingFiles}
+        onClose={() => setRenameOpen(false)}
+        onRename={handleRenameOutput}
+      />
+
+      {/* Settings Sheet */}
+      <SettingsSheet
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={settings}
+        onUpdateSettings={updateAppSettings}
+        onDetectAgain={() => void handleDetectAgain()}
+        onChooseManual={() => void handleChooseManualFfmpeg()}
+        onReinstallOrUpdate={() => {
+          setSettingsOpen(false);
+          setSettings((prev) => ({
+            ...prev,
+            ffmpegPath: "",
+            ffmpegVersion: "",
+            ffmpegSource: null,
+            ffprobeFound: false,
+            encoders: [],
+          }));
+          void startFfmpegInstall();
+        }}
+        onSimulateNoFfmpeg={() => {
+          setInstallState(IDLE_INSTALL);
+          setSettings((prev) => ({
+            ...prev,
+            ffmpegPath: "",
+            ffmpegVersion: "",
+            ffmpegSource: null,
+            ffprobeFound: false,
+          }));
+        }}
+        onToggleLimitedEncoders={() => {
+          const nextEnc = isLimitedEncoders ? FULL_ENCODERS : LIMITED_ENCODERS;
+          setSettings((prev) => ({ ...prev, encoders: nextEnc }));
+        }}
+        isLimitedEncoders={isLimitedEncoders}
+        onChooseDefaultDir={async () => {
+          if (!inTauri) {
+            updateAppSettings({
+              defaultOutputDir: settings.defaultOutputDir ? "" : "F:\\Exports",
+            });
+            return;
+          }
+          const picked = await pickOutputFolderDialog();
+          if (picked) {
+            updateAppSettings({ defaultOutputDir: picked });
+            setOutputDir(picked);
+          }
+        }}
+        ffmpegError={ffmpegError}
+      />
+
+      {/* Global Drag-Over Overlay */}
+      {draggingOver && (
+        <div className="fixed inset-0 z-50 bg-[var(--accent)]/15 backdrop-blur-xs border-2 border-dashed border-[var(--accent)] m-2 rounded-2xl flex flex-col items-center justify-center pointer-events-none">
+          <div className="px-6 py-4 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-[var(--shadow-sheet)] flex items-center gap-3">
+            <Upload className="w-5 h-5 text-[var(--accent)]" />
+            <span className="text-[14px] font-semibold text-[var(--text-primary)]">
+              {activeTab === "trim"
+                ? "Drop a video to load into Trim"
+                : activeTab === "join"
+                  ? "Drop two or more clips to add to Join"
+                  : activeTab === "tools"
+                    ? "Drop a file to load into Tools"
+                    : "Drop media files to add to Convert"}
+            </span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;
