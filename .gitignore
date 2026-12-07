@@ -1,0 +1,16 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+*.tsbuildinfo
+
+# Local handoff / personal notes
+BUILD_PROMPT.md
+reference/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+docs/screenshots/.trim-hero.jpg
+PureCut-Android

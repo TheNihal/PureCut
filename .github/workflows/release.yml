@@ -1,0 +1,207 @@
+name: Release Windows Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_override:
+        description: "Optional tag (e.g. v0.2.0). Leave blank to use package.json version."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Determine release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $ver = (Get-Content package.json | ConvertFrom-Json).version
+          $tag = if ("${{ github.event.inputs.tag_override }}".Trim()) {
+            "${{ github.event.inputs.tag_override }}".Trim()
+          } elseif ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            "${{ github.ref_name }}"
+          } else {
+            "v$ver"
+          }
+          "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Using release tag: $tag (app version: $ver)"
+
+      - name: Install dependencies & run tests
+        run: |
+          npm ci
+          npm test
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Configure signed updater artifacts when signing key is set
+        id: updater_ci
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        run: |
+          $hasPriv = -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)
+          $pub = if ($env:TAURI_SIGNING_PUBLIC_KEY) { $env:TAURI_SIGNING_PUBLIC_KEY.Trim() } else { "" }
+          if ($hasPriv) {
+            $overlay = @{ bundle = @{ createUpdaterArtifacts = $true } }
+            if ($pub) {
+              $overlay.plugins = @{ updater = @{ pubkey = $pub } }
+            }
+            $overlay | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 "src-tauri\tauri.updater-ci.conf.json"
+            "tauri_args=--config src-tauri/tauri.updater-ci.conf.json" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "Updater artifact signing enabled."
+          } else {
+            "tauri_args=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "TAURI_SIGNING_PRIVATE_KEY secret not set; building standard installers without updater artifacts."
+          }
+
+      - name: Build & upload installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        with:
+          args: ${{ steps.updater_ci.outputs.tauri_args }}
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: "PureCut ${{ steps.meta.outputs.tag }}"
+          releaseBody: |
+            Windows 10/11 installer (NSIS + MSI) and portable executable for PureCut. First launch offers a one-click FFmpeg installer (~113 MB, SHA-256 verified) if FFmpeg isn't already installed.
+
+            Note: Unsigned release — if Windows SmartScreen prompts, click **More info -> Run anyway**. Verify downloads against `SHA256SUMS.txt`.
+          releaseDraft: false
+          prerelease: false
+
+      - name: Upload portable exe & SHA256SUMS.txt
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = "${{ steps.meta.outputs.ver }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $portable = "src-tauri\target\release\PureCut_${ver}_x64_portable.exe"
+          Copy-Item "src-tauri\target\release\purecut.exe" $portable -Force
+
+          $nsis = Get-ChildItem "src-tauri\target\release\bundle\nsis\*.exe" | Select-Object -First 1
+          $msi = Get-ChildItem "src-tauri\target\release\bundle\msi\*.msi" | Select-Object -First 1
+          Get-FileHash -Algorithm SHA256 $nsis.FullName, $msi.FullName, (Resolve-Path $portable).Path |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content -Encoding UTF8 "SHA256SUMS.txt"
+
+          gh release upload "$tag" $portable "SHA256SUMS.txt" --clobber
+          gh release edit "$tag" --latest --prerelease=false --draft=false
+
+  build-msix:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies & test Store channel
+        shell: pwsh
+        env:
+          VITE_DIST_CHANNEL: msstore
+        run: |
+          npm ci
+          npm test
+
+      - name: Run Rust Store-feature tests & build Store binary
+        shell: pwsh
+        env:
+          VITE_DIST_CHANNEL: msstore
+          TAURI_CONFIG: src-tauri/tauri.msstore.conf.json
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --features msstore
+          npx tauri build --no-bundle --config src-tauri/tauri.msstore.conf.json --features msstore -- --no-default-features
+
+      - name: Package MSIX via Windows SDK MakeAppx
+        id: msix
+        shell: pwsh
+        run: |
+          $ver = (Get-Content package.json | ConvertFrom-Json).version
+          $msixVer = "$ver.0"
+          $stage = "src-tauri\target\msix-stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path "$stage\Assets" | Out-Null
+
+          Copy-Item "src-tauri\target\release\purecut.exe" "$stage\purecut.exe" -Force
+          if (Test-Path "src-tauri\target\release\WebView2Loader.dll") {
+            Copy-Item "src-tauri\target\release\WebView2Loader.dll" "$stage\WebView2Loader.dll" -Force
+          }
+          Copy-Item "src-tauri\msix\Assets\*" "$stage\Assets\" -Force
+
+          $manifest = Get-Content "src-tauri\msix\AppxManifest.xml" -Raw
+          $manifest = $manifest -creplace '(<Identity\b[^>]*?\bVersion=")[^"]+(")', "`${1}$msixVer`${2}"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $stage).Path "AppxManifest.xml"), $manifest, [System.Text.UTF8Encoding]::new($false))
+          [xml]$parsedManifest = Get-Content "$stage\AppxManifest.xml"
+          if ($parsedManifest.Package.Identity.Version -ne $msixVer) {
+            throw "MSIX Version replacement failed: $($parsedManifest.Package.Identity.Version)"
+          }
+          if ($parsedManifest.Package.Identity.ProcessorArchitecture -ne "x64") {
+            throw "Unexpected MSIX architecture: $($parsedManifest.Package.Identity.ProcessorArchitecture)"
+          }
+
+          $makeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "makeappx.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\x64\\" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $makeAppx) {
+            throw "Windows SDK makeappx.exe (x64) not found on runner."
+          }
+
+          $outDir = "src-tauri\target\msix"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $msixPath = "$outDir\PureCut_${ver}_x64.msix"
+          & $makeAppx.FullName pack /d $stage /p $msixPath /o
+          if ($LASTEXITCODE -ne 0) {
+            throw "MakeAppx failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path $msixPath) -or ((Get-Item $msixPath).Length -lt 1000000)) {
+            throw "Generated MSIX package is missing or unexpectedly small."
+          }
+          "msix_path=$msixPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "msix_name=PureCut_${ver}_x64.msix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload MSIX Store package artifact (not published to free GitHub Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.msix.outputs.msix_name }}
+          path: ${{ steps.msix.outputs.msix_path }}
+          if-no-files-found: error
