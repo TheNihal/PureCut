@@ -1,0 +1,306 @@
+import React from "react";
+import {
+  ArrowLeftRight,
+  Combine,
+  ExternalLink,
+  FolderOpen,
+  Maximize2,
+  Minus,
+  Monitor,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Scissors,
+  Settings,
+  Sun,
+  Terminal,
+  Wrench,
+  X,
+} from "lucide-react";
+import { NavTab, ThemeMode } from "../types/video";
+
+interface TitleBarProps {
+  activeTab: NavTab;
+  onSelectTab: (tab: NavTab) => void;
+  subtitle: string;
+  theme: ThemeMode;
+  onCycleTheme: () => void;
+  showLosslessCut: boolean;
+  onOpenLosslessCut: () => void;
+  onOpenSettings: () => void;
+  logOpen: boolean;
+  logCount: number;
+  onToggleLog: () => void;
+  outputDir: string;
+  onChooseOutputDir: () => void;
+  showSidebarToggle: boolean;
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
+  showInspectorToggle: boolean;
+  inspectorOpen: boolean;
+  onToggleInspector: () => void;
+}
+
+const TAB_TITLES: Record<NavTab, string> = {
+  trim: "Trim Video",
+  convert: "Convert & Remux",
+  join: "Join Clips",
+  tools: "Quick Tools",
+};
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export const TitleBar: React.FC<TitleBarProps> = ({
+  activeTab,
+  onSelectTab,
+  subtitle,
+  theme,
+  onCycleTheme,
+  showLosslessCut,
+  onOpenLosslessCut,
+  onOpenSettings,
+  logOpen,
+  logCount,
+  onToggleLog,
+  outputDir,
+  onChooseOutputDir,
+  showSidebarToggle,
+  sidebarOpen,
+  onToggleSidebar,
+  showInspectorToggle,
+  inspectorOpen,
+  onToggleInspector,
+}) => {
+  const handleWindowAction = async (action: "close" | "minimize" | "maximize") => {
+    if (!isTauriRuntime()) return;
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      const win = getCurrentWindow();
+      if (action === "close") await win.close();
+      else if (action === "minimize") await win.minimize();
+      else await win.toggleMaximize();
+    } catch {
+      // Ignore outside Tauri runtime
+    }
+  };
+
+  const ThemeIcon = theme === "dark" ? Moon : theme === "light" ? Sun : Monitor;
+  const themeLabel =
+    theme === "dark" ? "Dark" : theme === "light" ? "Light" : "System";
+
+  return (
+    <header
+      data-tauri-drag-region
+      onDoubleClick={() => void handleWindowAction("maximize")}
+      className="h-11 shrink-0 flex items-center justify-between px-3.5 border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] backdrop-blur-2xl select-none"
+    >
+      {/* Left: macOS-style traffic-light controls + active screen title */}
+      <div className="flex items-center gap-3.5 min-w-0">
+        <div
+          className="group flex items-center gap-2 py-1 pr-1 shrink-0"
+          onMouseDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            aria-label="Close window"
+            title="Close"
+            onClick={() => void handleWindowAction("close")}
+            className="w-3 h-3 rounded-full bg-[#FF5F57] border border-black/15 flex items-center justify-center text-black/75 hover:brightness-95 active:scale-95 ui-transition cursor-pointer"
+          >
+            <X className="w-2 h-2 opacity-0 group-hover:opacity-100 stroke-[2.6]" />
+          </button>
+          <button
+            type="button"
+            aria-label="Minimize window"
+            title="Minimize"
+            onClick={() => void handleWindowAction("minimize")}
+            className="w-3 h-3 rounded-full bg-[#FEBC2E] border border-black/15 flex items-center justify-center text-black/75 hover:brightness-95 active:scale-95 ui-transition cursor-pointer"
+          >
+            <Minus className="w-2 h-2 opacity-0 group-hover:opacity-100 stroke-[2.6]" />
+          </button>
+          <button
+            type="button"
+            aria-label="Maximize or restore window"
+            title="Maximize / Restore"
+            onClick={() => void handleWindowAction("maximize")}
+            className="w-3 h-3 rounded-full bg-[#28C840] border border-black/15 flex items-center justify-center text-black/75 hover:brightness-95 active:scale-95 ui-transition cursor-pointer"
+          >
+            <Maximize2 className="w-1.5 h-1.5 opacity-0 group-hover:opacity-100 stroke-[2.6]" />
+          </button>
+        </div>
+
+        {showSidebarToggle && (
+          <div
+            className="flex items-center gap-1.5 shrink-0"
+            onMouseDown={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              aria-label={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+              title={`${sidebarOpen ? "Hide" : "Show"} Sidebar (Ctrl+B)`}
+              className={`h-7 px-2 rounded-lg text-[12px] font-medium border flex items-center gap-1.5 ui-transition cursor-pointer ${
+                !sidebarOpen
+                  ? "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/30"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] border-[var(--border-hairline)]"
+              }`}
+            >
+              {sidebarOpen ? (
+                <PanelLeftClose className="w-3.5 h-3.5" />
+              ) : (
+                <PanelLeftOpen className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            {!sidebarOpen && (
+              <div className="flex items-center p-0.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-hairline)]">
+                {(
+                  [
+                    { id: "trim", label: "Trim", icon: Scissors },
+                    { id: "convert", label: "Convert", icon: ArrowLeftRight },
+                    { id: "join", label: "Join", icon: Combine },
+                    { id: "tools", label: "Tools", icon: Wrench },
+                  ] as const
+                ).map((item) => {
+                  const Icon = item.icon;
+                  const isActive = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => onSelectTab(item.id)}
+                      className={`h-6 px-2 rounded-md text-[11.5px] font-medium flex items-center gap-1 ui-transition cursor-pointer ${
+                        isActive
+                          ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs"
+                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <Icon
+                        className={`w-3 h-3 ${
+                          isActive ? "text-[var(--accent)]" : "text-[var(--text-muted)]"
+                        }`}
+                      />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div data-tauri-drag-region className="flex items-baseline gap-2 min-w-0">
+          <h1
+            data-tauri-drag-region
+            className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)] whitespace-nowrap"
+          >
+            {TAB_TITLES[activeTab]}
+          </h1>
+          <span
+            data-tauri-drag-region
+            className={`text-[12px] text-[var(--text-muted)] truncate ${
+              !sidebarOpen ? "hidden xl:inline" : "hidden md:inline"
+            }`}
+          >
+            {subtitle}
+          </span>
+        </div>
+      </div>
+
+      {/* Right: Unified toolbar actions */}
+      <div
+        className="flex items-center gap-1.5 shrink-0"
+        onMouseDown={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
+        {activeTab === "trim" && showLosslessCut && (
+          <button
+            type="button"
+            onClick={onOpenLosslessCut}
+            className="h-7 px-2.5 rounded-lg text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] flex items-center gap-1.5 ui-transition cursor-pointer"
+            title="Open current video in LosslessCut"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">Open in LosslessCut</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onChooseOutputDir}
+          className="h-7 px-2.5 rounded-lg text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] flex items-center gap-1.5 ui-transition cursor-pointer max-w-[165px]"
+          title={outputDir ? `Saving to: ${outputDir}` : "Saving to same folder as source"}
+        >
+          <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
+          <span className="truncate">
+            {outputDir ? outputDir.split(/[\\/]/).pop() || outputDir : "Same as source"}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleLog}
+          className={`h-7 px-2.5 rounded-lg text-[12px] font-medium border flex items-center gap-1.5 ui-transition cursor-pointer ${
+            logOpen
+              ? "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/30"
+              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] border-[var(--border-hairline)]"
+          }`}
+          title="Toggle FFmpeg Log Drawer"
+        >
+          <Terminal className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">Log</span>
+          <span className="tabular-nums text-[11px] px-1.5 rounded-full bg-black/10 dark:bg-white/10">
+            {logCount}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onCycleTheme}
+          className="h-7 px-2 rounded-lg text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] flex items-center gap-1.5 ui-transition cursor-pointer"
+          title={`Appearance: ${themeLabel} (click to switch)`}
+        >
+          <ThemeIcon className="w-3.5 h-3.5" />
+          <span className="hidden xl:inline">{themeLabel}</span>
+        </button>
+
+        {showInspectorToggle && (
+          <button
+            type="button"
+            onClick={onToggleInspector}
+            aria-label={inspectorOpen ? "Hide inspector" : "Show inspector"}
+            title={`${inspectorOpen ? "Hide" : "Show"} Inspector (Ctrl+I)`}
+            className={`h-7 px-2 rounded-lg text-[12px] font-medium border flex items-center gap-1.5 ui-transition cursor-pointer ${
+              inspectorOpen
+                ? "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/30"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] border-[var(--border-hairline)]"
+            }`}
+          >
+            {inspectorOpen ? (
+              <PanelRightClose className="w-3.5 h-3.5" />
+            ) : (
+              <PanelRightOpen className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden xl:inline">Inspector</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          aria-label="Settings"
+          title="Settings"
+          className="w-7 h-7 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] flex items-center justify-center ui-transition cursor-pointer"
+        >
+          <Settings className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </header>
+  );
+};
