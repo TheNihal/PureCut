@@ -128,6 +128,7 @@ export interface JobStatus {
   outputPath?: string;
   outputCount?: number;
   elapsedSec?: number;
+  etaText?: string;
   errorMessage?: string;
 }
 
@@ -185,7 +186,7 @@ export interface ConvertScreenState {
   cover: CoverConfig | null;
 }
 
-export type ToolSubMode = "compress" | "gif" | "audio";
+export type ToolSubMode = "compress" | "gif" | "audio" | "cover";
 export type CompressPreset = "high" | "balanced" | "small" | "target";
 export type AudioToolAction = "extract" | "remove";
 export type AudioExtractFormat = "mp3" | "m4a" | "flac" | "wav";
@@ -203,6 +204,7 @@ export interface ToolsScreenState {
   gifWidth: 480 | 640 | 720;
   audioAction: AudioToolAction;
   audioExtractFormat: AudioExtractFormat;
+  cover: CoverConfig | null;
   outputStem: string;
 }
 

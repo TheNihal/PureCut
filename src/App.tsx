@@ -96,6 +96,7 @@ import {
   tauriSetWindowTheme,
   tauriShowInFolder,
   tauriStartAudioTool,
+  tauriStartCoverTool,
   tauriStartCompress,
   tauriStartConvert,
   tauriStartGif,
@@ -241,6 +242,7 @@ const EMPTY_TOOLS_STATE: ToolsScreenState = {
   gifWidth: 480,
   audioAction: "extract",
   audioExtractFormat: "mp3",
+  cover: null,
   outputStem: "",
 };
 
@@ -521,6 +523,46 @@ export function App() {
     };
   }, [inTauri, applyStartupPayload, appendLog]);
 
+  const jobEtaRef = useRef<{
+    startedAt: number;
+    smoothedRate: number | null;
+    lastProgress: number;
+  } | null>(null);
+
+  const computeJobEta = (state: JobStatus["state"], progress: number): string | undefined => {
+    if (state !== "running" || progress < 0 || progress >= 100) {
+      jobEtaRef.current = null;
+      return undefined;
+    }
+    const now = performance.now();
+    const prev = jobEtaRef.current;
+    if (!prev || progress === 0 || progress < prev.lastProgress) {
+      jobEtaRef.current = { startedAt: now, smoothedRate: null, lastProgress: progress };
+      return progress > 0 ? "Estimating…" : undefined;
+    }
+    const elapsedSec = (now - prev.startedAt) / 1000;
+    if (progress < 2 || elapsedSec < 1.5) {
+      prev.lastProgress = progress;
+      return "Estimating…";
+    }
+    const instantRate = progress / elapsedSec;
+    const smoothedRate =
+      prev.smoothedRate === null
+        ? instantRate
+        : 0.35 * instantRate + 0.65 * prev.smoothedRate;
+    prev.smoothedRate = smoothedRate;
+    prev.lastProgress = progress;
+    if (smoothedRate <= 0) return "Estimating…";
+    const remainingSec = Math.max(0, Math.round((100 - progress) / smoothedRate));
+    if (remainingSec < 60) return `~${remainingSec}s left`;
+    const mins = Math.floor(remainingSec / 60);
+    const secs = remainingSec % 60;
+    if (mins < 60) return `~${mins}m ${secs}s left`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `~${hrs}h ${remMins}m left`;
+  };
+
   // Listen to backend job progress, logs, FFmpeg install, and Trim prep events
   useEffect(() => {
     if (!inTauri) return;
@@ -535,6 +577,7 @@ export function App() {
             state: p.state,
             label: p.label,
             progress: p.progress,
+            etaText: computeJobEta(p.state, p.progress),
             outputPath: p.outputPath,
             outputCount: p.outputCount,
             errorMessage: p.errorMessage,
@@ -1487,7 +1530,7 @@ export function App() {
     }
   };
 
-  const handlePickCoverImage = async (target: "trim" | "convert") => {
+  const handlePickCoverImage = async (target: "trim" | "convert" | "tools") => {
     if (!inTauri) {
       const mockCover: CoverConfig = {
         imagePath: "C:\\Images\\cover.png",
@@ -1497,6 +1540,17 @@ export function App() {
       };
       if (target === "trim") {
         setTrimState((prev) => ({
+          ...prev,
+          cover: prev.cover
+            ? {
+                ...prev.cover,
+                imagePath: mockCover.imagePath,
+                imagePreviewUrl: mockCover.imagePreviewUrl,
+              }
+            : mockCover,
+        }));
+      } else if (target === "tools") {
+        setToolsState((prev) => ({
           ...prev,
           cover: prev.cover
             ? {
@@ -1525,6 +1579,16 @@ export function App() {
     const imagePreviewUrl = await tauriConvertFileSrc(picked).catch(() => null);
     if (target === "trim") {
       setTrimState((prev) => ({
+        ...prev,
+        cover: {
+          imagePath: picked,
+          imagePreviewUrl,
+          mode: prev.cover?.mode ?? "attach",
+          durationSec: prev.cover?.durationSec ?? 1.5,
+        },
+      }));
+    } else if (target === "tools") {
+      setToolsState((prev) => ({
         ...prev,
         cover: {
           imagePath: picked,
@@ -1707,6 +1771,20 @@ export function App() {
                 fps: gifFps,
                 width: gifWidth,
                 outputStem: outputStem || `${video.stem}_clip`,
+                outputDir,
+              }).catch(handleErr);
+            } else if (subMode === "cover" && toolsState.cover) {
+              void tauriStartCoverTool({
+                ffmpegPath: settings.ffmpegPath,
+                ffprobePath,
+                encoders: settings.encoders,
+                inputPath: video.path,
+                cover: {
+                  imagePath: toolsState.cover.imagePath,
+                  mode: toolsState.cover.mode,
+                  durationSec: toolsState.cover.durationSec,
+                },
+                outputStem: outputStem || `${video.stem}_thumbnail`,
                 outputDir,
               }).catch(handleErr);
             } else {
@@ -2123,6 +2201,20 @@ export function App() {
                 outputStem: outputStem || `${video.stem}_clip`,
                 outputDir,
               }).catch(handleErr);
+            } else if (subMode === "cover" && toolsState.cover) {
+              void tauriStartCoverTool({
+                ffmpegPath: settings.ffmpegPath,
+                ffprobePath,
+                encoders: settings.encoders,
+                inputPath: video.path,
+                cover: {
+                  imagePath: toolsState.cover.imagePath,
+                  mode: toolsState.cover.mode,
+                  durationSec: toolsState.cover.durationSec,
+                },
+                outputStem: outputStem || `${video.stem}_thumbnail`,
+                outputDir,
+              }).catch(handleErr);
             } else {
               void tauriStartAudioTool({
                 ffmpegPath: settings.ffmpegPath,
@@ -2452,6 +2544,7 @@ export function App() {
                         });
                       }}
                       onBrowseVideo={() => void handleBrowseToolsVideo()}
+                      onPickCoverImage={() => void handlePickCoverImage("tools")}
                       onClearVideo={() =>
                         setToolsState({
                           ...EMPTY_TOOLS_STATE,

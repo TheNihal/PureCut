@@ -10,7 +10,7 @@ interface CoverImageCardProps {
   onChange: (cover: CoverConfig | null) => void;
 }
 
-const OPENING_DURATIONS = [1, 1.5, 2, 3];
+const OPENING_DURATIONS = [0, 1, 1.5, 2, 3];
 
 export const CoverImageCard: React.FC<CoverImageCardProps> = ({
   cover,
@@ -26,7 +26,7 @@ export const CoverImageCard: React.FC<CoverImageCardProps> = ({
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] flex items-center gap-1.5">
           <Image className="w-3.5 h-3.5 text-[var(--accent)]" />
-          Cover / Opening Image
+          Cover / Thumbnail
         </span>
         {cover && (
           <button
@@ -43,7 +43,7 @@ export const CoverImageCard: React.FC<CoverImageCardProps> = ({
 
       {unsupportedContainer ? (
         <div className="text-[11px] text-[var(--text-muted)] leading-snug">
-          Cover thumbnail and opening frame apply to MKV, MP4, or MOV output.
+          Cover and thumbnail apply to MKV, MP4, or MOV output.
         </div>
       ) : !cover ? (
         <button
@@ -53,7 +53,7 @@ export const CoverImageCard: React.FC<CoverImageCardProps> = ({
           className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-45 border border-dashed border-[var(--border-strong)] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center gap-1.5 ui-transition cursor-pointer disabled:cursor-not-allowed"
         >
           <Image className="w-3.5 h-3.5 text-[var(--accent)]" />
-          Choose Cover / Intro Image…
+          Choose Thumbnail Image…
         </button>
       ) : (
         <div className="space-y-2">
@@ -110,14 +110,14 @@ export const CoverImageCard: React.FC<CoverImageCardProps> = ({
                   : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
-              Opening frame
+              Thumbnail
             </button>
           </div>
 
           {cover.mode === "prepend" ? (
             <div className="space-y-1">
               <div className="flex items-center justify-between text-[10.5px] text-[var(--text-secondary)]">
-                <span>Intro length</span>
+                <span>Thumbnail length</span>
                 <div className="flex items-center gap-1">
                   {OPENING_DURATIONS.map((sec) => (
                     <button
@@ -131,14 +131,16 @@ export const CoverImageCard: React.FC<CoverImageCardProps> = ({
                           : "bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                       }`}
                     >
-                      {sec}s
+                      {sec === 0 ? "1st frame" : `${sec}s`}
                     </button>
                   ))}
                 </div>
               </div>
               <div className="text-[10px] text-[var(--text-muted)] flex items-center gap-1">
                 <Sparkles className="w-3 h-3 text-[var(--accent)] shrink-0" />
-                Prepends an opening clip (re-encodes output).
+                {cover.durationSec <= 0.1
+                  ? "Places the thumbnail on frame 1 so platforms show it as the preview."
+                  : "Adds this thumbnail at the start of the video with accurate audio and duration."}
               </div>
             </div>
           ) : (

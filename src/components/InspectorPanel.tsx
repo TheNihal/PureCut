@@ -91,7 +91,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </span>
               </div>
               <span className="text-[11px] font-mono tabular-nums text-[var(--text-secondary)] shrink-0">
-                {job.progress < 0 ? "Working…" : `${job.progress}%`}
+                {job.progress < 0
+                  ? "Working…"
+                  : job.etaText
+                    ? `${job.progress}% · ${job.etaText}`
+                    : `${job.progress}%`}
               </span>
             </div>
             <div className="h-1.5 w-full rounded-full bg-[var(--bg-surface-elevated)] overflow-hidden">
@@ -269,7 +273,11 @@ export const SlimBottomBar: React.FC<SlimBottomBarProps> = ({
               />
             </div>
             <span className="text-[11px] font-mono tabular-nums text-[var(--text-secondary)] shrink-0">
-              {job.progress < 0 ? "…" : `${job.progress}%`}
+              {job.progress < 0
+                ? "…"
+                : job.etaText
+                  ? `${job.progress}% · ${job.etaText}`
+                  : `${job.progress}%`}
             </span>
             <button
               type="button"

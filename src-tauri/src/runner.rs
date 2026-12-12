@@ -1,8 +1,10 @@
 use crate::ffmpeg::{
-    copy_args, copy_problems, encode_args, probe_media, unique_path, validate_windows_stem,
-    CREATE_NO_WINDOW,
+    concat_copy_args, concat_list_text, copy_args, copy_problems, encode_args, probe_media,
+    unique_path, validate_windows_stem, ProbedMedia, CREATE_NO_WINDOW,
 };
-use crate::tools::{build_attach_cover_args, build_prepend_opening_args, CoverInput};
+use crate::tools::{
+    build_attach_cover_args, build_prepend_opening_args, CoverInput,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -369,6 +371,18 @@ pub fn run_convert_batch(
                 label: String,
                 duration: Option<f64>,
             },
+            SmartPrepend {
+                intro_job: PlannedJob,
+                intro_temp: PathBuf,
+                concat_list_temp: PathBuf,
+                src_path: String,
+                main_info: ProbedMedia,
+                final_out: PathBuf,
+                cover: CoverInput,
+                ext: String,
+                name: String,
+                duration: Option<f64>,
+            },
         }
 
         let mut tasks: Vec<ConvertTask> = Vec::new();
@@ -441,6 +455,8 @@ pub fn run_convert_batch(
 
             if let Some(cov) = active_cover {
                 if cov.mode == "prepend" {
+                    // Use filter_complex concat directly so duration and audio stay accurate
+                    // without concat-demuxer timebase mismatches.
                     match build_prepend_opening_args(
                         &info,
                         &item.input_path,
@@ -451,7 +467,7 @@ pub fn run_convert_batch(
                     ) {
                         Ok(args) => {
                             tasks.push(ConvertTask::Single(PlannedJob {
-                                label: format!("Converting + opening image: {name}"),
+                                label: format!("Converting + thumbnail: {name}"),
                                 args,
                                 output_path: out_path,
                                 duration: info.duration.map(|d| d + cov.duration_sec),
@@ -597,6 +613,99 @@ pub fn run_convert_batch(
                     }
                     let _ = fs::remove_file(&temp_file);
                     if ok2 {
+                        let out_str = final_out.to_string_lossy().into_owned();
+                        emit_log(&app, "success", format!("Saved: {out_str}"));
+                        saved_outputs.push(out_str);
+                    } else {
+                        let _ = fs::remove_file(&final_out);
+                        if !runner.cancelled.load(Ordering::SeqCst) {
+                            failed += 1;
+                        }
+                    }
+                }
+                ConvertTask::SmartPrepend {
+                    intro_job,
+                    intro_temp,
+                    concat_list_temp,
+                    src_path,
+                    main_info,
+                    final_out,
+                    cover: cov,
+                    ext: job_ext,
+                    name,
+                    duration,
+                } => {
+                    let s1_span = (span / 3).max(1);
+                    let s2_span = (span - s1_span).max(1);
+                    let intro_ok = run_ffmpeg_step(&app, &runner, &ffmpeg_exe, &intro_job, base, s1_span);
+                    let mut final_ok = false;
+
+                    if intro_ok && !runner.cancelled.load(Ordering::SeqCst) {
+                        let body = concat_list_text(&[
+                            intro_temp.to_string_lossy().into_owned(),
+                            src_path.clone(),
+                        ]);
+                        if fs::write(&concat_list_temp, body).is_ok() {
+                            let has_mov_text = main_info
+                                .streams
+                                .iter()
+                                .any(|s| s.codec_name == "mov_text");
+                            let mut concat_args = vec![
+                                "-f".to_string(),
+                                "concat".to_string(),
+                                "-safe".to_string(),
+                                "0".to_string(),
+                                "-i".to_string(),
+                                concat_list_temp.to_string_lossy().into_owned(),
+                            ];
+                            concat_args.extend(concat_copy_args(&job_ext, has_mov_text));
+                            let concat_job = PlannedJob {
+                                label: format!("Smart joining opening image: {name}"),
+                                args: concat_args,
+                                output_path: final_out.clone(),
+                                duration,
+                            };
+                            final_ok = run_ffmpeg_step(
+                                &app,
+                                &runner,
+                                &ffmpeg_exe,
+                                &concat_job,
+                                base + s1_span,
+                                s2_span,
+                            );
+                        }
+                    }
+
+                    let _ = fs::remove_file(&intro_temp);
+                    let _ = fs::remove_file(&concat_list_temp);
+
+                    if !final_ok && !runner.cancelled.load(Ordering::SeqCst) {
+                        emit_log(
+                            &app,
+                            "warn",
+                            format!(
+                                "Smart opening-image join failed for {name}; falling back to full re-encode."
+                            ),
+                        );
+                        if let Ok(fallback_args) = build_prepend_opening_args(
+                            &main_info,
+                            &src_path,
+                            &cov.image_path,
+                            cov.duration_sec,
+                            &job_ext,
+                            &enc_set,
+                        ) {
+                            let fb_job = PlannedJob {
+                                label: format!("Re-encoding + opening image: {name}"),
+                                args: fallback_args,
+                                output_path: final_out.clone(),
+                                duration,
+                            };
+                            final_ok = run_ffmpeg_step(&app, &runner, &ffmpeg_exe, &fb_job, base, span);
+                        }
+                    }
+
+                    if final_ok {
                         let out_str = final_out.to_string_lossy().into_owned();
                         emit_log(&app, "success", format!("Saved: {out_str}"));
                         saved_outputs.push(out_str);

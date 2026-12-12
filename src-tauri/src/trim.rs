@@ -1159,40 +1159,48 @@ pub fn run_trim_segments_export(
             if let Some(cov) = active_cover {
                 let base_info = probe_media(&ffprobe_exe, &base_target)
                     .unwrap_or_else(|_| working.clone());
-                let cover_args_res = if cov.mode == "prepend" {
-                    build_prepend_opening_args(
+                let base_src = base_target.to_string_lossy().into_owned();
+                if cov.mode == "prepend" {
+                    // Use filter_complex concat (build_prepend_opening_args) directly so
+                    // duration and audio stay 100% accurate without concat-demuxer timebase bugs.
+                    match build_prepend_opening_args(
                         &base_info,
-                        &base_target.to_string_lossy(),
+                        &base_src,
                         &cov.image_path,
                         cov.duration_sec,
                         &ext,
                         &enc_set,
-                    )
-                } else {
-                    build_attach_cover_args(
-                        &base_info,
-                        &base_target.to_string_lossy(),
-                        &cov.image_path,
-                        &ext,
-                    )
-                };
-                match cover_args_res {
-                    Ok(args) => {
-                        let c_job = PlannedJob {
-                            label: if cov.mode == "prepend" {
-                                "Adding opening image".into()
-                            } else {
-                                "Attaching cover thumbnail".into()
-                            },
-                            args,
-                            output_path: final_out.clone(),
-                            duration: Some(total_dur.max(0.01)),
-                        };
-                        final_ok = run_ffmpeg_step(&app, &runner, &ffmpeg_exe, &c_job, 80, 20);
+                    ) {
+                        Ok(args) => {
+                            let c_job = PlannedJob {
+                                label: "Adding thumbnail".into(),
+                                args,
+                                output_path: final_out.clone(),
+                                duration: Some((total_dur + cov.duration_sec).max(0.01)),
+                            };
+                            final_ok =
+                                run_ffmpeg_step(&app, &runner, &ffmpeg_exe, &c_job, 80, 20);
+                        }
+                        Err(e) => {
+                            emit_log(&app, "error", e);
+                            final_ok = false;
+                        }
                     }
-                    Err(e) => {
-                        emit_log(&app, "error", e);
-                        final_ok = false;
+                } else {
+                    match build_attach_cover_args(&base_info, &base_src, &cov.image_path, &ext) {
+                        Ok(args) => {
+                            let c_job = PlannedJob {
+                                label: "Attaching cover thumbnail".into(),
+                                args,
+                                output_path: final_out.clone(),
+                                duration: Some(total_dur.max(0.01)),
+                            };
+                            final_ok = run_ffmpeg_step(&app, &runner, &ffmpeg_exe, &c_job, 80, 20);
+                        }
+                        Err(e) => {
+                            emit_log(&app, "error", e);
+                            final_ok = false;
+                        }
                     }
                 }
             }

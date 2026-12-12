@@ -77,7 +77,7 @@ interface TrimSnapshot {
   activeSegmentId: string | null;
 }
 
-const SPEED_OPTIONS = [0.5, 1, 1.5, 2] as const;
+const SPEED_OPTIONS = [0.5, 1, 1.2, 1.3, 1.5, 2] as const;
 
 interface TrimStageProps {
   state: TrimScreenState;
@@ -282,6 +282,25 @@ export const TrimView: React.FC<TrimStageProps> = ({
     });
     onTimeErrorChange(null);
   }, [busy, onChange, onTimeErrorChange]);
+
+  const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
+  const [customSpeedInput, setCustomSpeedInput] = useState(() => String(playbackSpeed));
+  const speedMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setCustomSpeedInput(String(playbackSpeed));
+  }, [playbackSpeed]);
+
+  useEffect(() => {
+    if (!speedMenuOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (speedMenuRef.current && !speedMenuRef.current.contains(e.target as Node)) {
+        setSpeedMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    return () => window.removeEventListener('pointerdown', handlePointerDown);
+  }, [speedMenuOpen]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -1155,20 +1174,91 @@ export const TrimView: React.FC<TrimStageProps> = ({
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={() => {
-                const idx = SPEED_OPTIONS.indexOf(
-                  (playbackSpeed as (typeof SPEED_OPTIONS)[number]) ?? 1,
-                );
-                const next = SPEED_OPTIONS[(idx + 1) % SPEED_OPTIONS.length];
-                onChange({ playbackSpeed: next });
-              }}
-              className="h-7 px-2 rounded-lg bg-[var(--bg-surface-elevated)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] text-[11px] font-mono font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] tabular-nums ui-transition cursor-pointer"
-              title="Cycle preview playback speed"
-            >
-              {playbackSpeed}x
-            </button>
+            <div ref={speedMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setSpeedMenuOpen((open) => !open)}
+                className={`h-7 px-2 rounded-lg border text-[11px] font-mono font-medium tabular-nums ui-transition cursor-pointer ${
+                  playbackSpeed !== 1
+                    ? 'bg-[var(--accent)]/12 border-[var(--accent)]/40 text-[var(--accent)]'
+                    : 'bg-[var(--bg-surface-elevated)] hover:bg-[var(--bg-surface-hover)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+                title="Preview playback speed (Default 1x, presets, or custom)"
+              >
+                {playbackSpeed}x
+              </button>
+
+              {speedMenuOpen && (
+                <div className="absolute bottom-full right-0 mb-1.5 w-48 p-2 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-hairline)] shadow-lg z-30">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Preview Speed
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onChange({ playbackSpeed: 1 });
+                        setSpeedMenuOpen(false);
+                      }}
+                      className="text-[10px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      Default (1x)
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1 mb-2">
+                    {SPEED_OPTIONS.map((speed) => (
+                      <button
+                        key={speed}
+                        type="button"
+                        onClick={() => {
+                          onChange({ playbackSpeed: speed });
+                          setSpeedMenuOpen(false);
+                        }}
+                        className={`h-6 rounded-md text-[11px] font-mono tabular-nums cursor-pointer ui-transition ${
+                          playbackSpeed === speed
+                            ? 'bg-[var(--accent)] text-white font-semibold'
+                            : 'bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-hairline)]'
+                        }`}
+                      >
+                        {speed}x
+                      </button>
+                    ))}
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const parsed = parseFloat(customSpeedInput);
+                      if (!Number.isFinite(parsed)) return;
+                      const clamped = Math.min(8, Math.max(0.25, Math.round(parsed * 100) / 100));
+                      onChange({ playbackSpeed: clamped });
+                      setCustomSpeedInput(String(clamped));
+                      setSpeedMenuOpen(false);
+                    }}
+                    className="flex items-center gap-1"
+                  >
+                    <input
+                      type="number"
+                      min={0.25}
+                      max={8}
+                      step={0.05}
+                      value={customSpeedInput}
+                      onChange={(e) => setCustomSpeedInput(e.target.value)}
+                      placeholder="Custom"
+                      aria-label="Custom preview playback speed"
+                      className="w-full h-6 px-1.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[11px] font-mono text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                    />
+                    <button
+                      type="submit"
+                      className="h-6 px-2 rounded-md bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] text-[10px] font-medium text-[var(--text-primary)] cursor-pointer shrink-0"
+                    >
+                      Set
+                    </button>
+                  </form>
+                </div>
+              )}
+            </div>
 
             <div className="flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-elevated)] overflow-hidden">
               <button

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -51,6 +51,61 @@ export const JoinView: React.FC<JoinStageProps> = ({
 }) => {
   const { clips, presetMode } = state;
   const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const cardRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const dragIdxRef = useRef<number | null>(null);
+  const hoverIdxRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (dragIdx === null) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const from = dragIdxRef.current;
+      if (from === null) return;
+      let target = from;
+      for (let i = 0; i < clips.length; i++) {
+        const el = cardRefs.current[i];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        const midY = rect.top + rect.height / 2;
+        if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+          target = i;
+          break;
+        }
+        if (i === 0 && e.clientY < midY) {
+          target = 0;
+          break;
+        }
+        if (i === clips.length - 1 && e.clientY > midY) {
+          target = clips.length - 1;
+          break;
+        }
+      }
+      hoverIdxRef.current = target;
+      setHoverIdx(target);
+    };
+
+    const handlePointerUp = () => {
+      const from = dragIdxRef.current;
+      const to = hoverIdxRef.current;
+      dragIdxRef.current = null;
+      hoverIdxRef.current = null;
+      setDragIdx(null);
+      setHoverIdx(null);
+      if (from !== null && to !== null && from !== to) {
+        onReorderClips(from, to);
+      }
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerUp);
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointercancel", handlePointerUp);
+    };
+  }, [dragIdx, clips.length, onReorderClips]);
   const totalDuration = clips.reduce((acc, c) => acc + (c.duration ?? 0), 0);
 
   const handlePrimaryAdd = () => {
@@ -167,22 +222,26 @@ export const JoinView: React.FC<JoinStageProps> = ({
           clips.map((clip, idx) => (
             <div
               key={clip.id}
-              draggable={!busy}
-              onDragStart={() => !busy && setDragIdx(idx)}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={() => {
-                if (!busy && dragIdx !== null && dragIdx !== idx) {
-                  onReorderClips(dragIdx, idx);
-                }
-                setDragIdx(null);
+              ref={(el) => {
+                cardRefs.current[idx] = el;
               }}
-              onDragEnd={() => setDragIdx(null)}
-              className={`rounded-xl bg-[var(--bg-surface)] border p-2.5 flex items-center gap-3 ui-transition ${
+              onPointerDown={(e) => {
+                if (busy || e.button !== 0) return;
+                if ((e.target as HTMLElement).closest("button")) return;
+                e.preventDefault();
+                dragIdxRef.current = idx;
+                hoverIdxRef.current = idx;
+                setDragIdx(idx);
+                setHoverIdx(idx);
+              }}
+              className={`rounded-xl bg-[var(--bg-surface)] border p-2.5 flex items-center gap-3 select-none ui-transition ${
                 busy ? "opacity-80 cursor-not-allowed" : "cursor-grab active:cursor-grabbing"
               } ${
                 dragIdx === idx
-                  ? "border-[var(--accent)] opacity-65 scale-[0.99]"
-                  : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
+                  ? "border-[var(--accent)] opacity-60 scale-[0.99] shadow-md"
+                  : dragIdx !== null && hoverIdx === idx
+                    ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/40"
+                    : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
               }`}
             >
               <div className="flex items-center gap-1.5 text-[var(--text-muted)] shrink-0">

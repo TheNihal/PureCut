@@ -1,6 +1,6 @@
 use crate::ffmpeg::{
-    codec_args, probe_media, resolve_target_folder, run_hidden, unique_path,
-    validate_windows_stem, ProbedMedia,
+    codec_args, copy_problems, probe_media, resolve_target_folder, run_hidden, unique_path,
+    validate_windows_stem, ProbedMedia, ProbedStream,
 };
 use crate::runner::{emit_log, emit_progress, run_single_job, JobRunnerState};
 use serde::Deserialize;
@@ -92,15 +92,17 @@ pub fn build_attach_cover_args(
             "-i".into(),
             image_path.to_string(),
             "-map".into(),
-            "0".into(),
+            "0:V?".into(),
             "-map".into(),
-            "-0:d".into(),
+            "0:a?".into(),
             "-map".into(),
             "1:V:0".into(),
             "-c".into(),
             "copy".into(),
             format!("-c:v:{v_count}"),
             "mjpeg".into(),
+            format!("-pix_fmt:v:{v_count}"),
+            "yuvj420p".into(),
             format!("-disposition:v:{v_count}"),
             "attached_pic".into(),
             "-movflags".into(),
@@ -136,16 +138,25 @@ pub fn build_prepend_opening_args(
     let w = (first_v.width.unwrap_or(1920) / 2 * 2).max(2);
     let h = (first_v.height.unwrap_or(1080) / 2 * 2).max(2);
     let fps = parse_fps_or_30(first_v.fps.as_deref());
-    let dur = if dur_sec.is_finite() {
+    let is_first_frame = dur_sec.is_finite() && dur_sec <= 0.1;
+    let dur = if is_first_frame {
+        1.0 / fps
+    } else if dur_sec.is_finite() {
         dur_sec.clamp(0.5, 5.0)
     } else {
         1.5
+    };
+    let input_t = if is_first_frame { 0.5 } else { dur };
+    let v0_trim = if is_first_frame {
+        ",trim=end_frame=1,setpts=PTS-STARTPTS"
+    } else {
+        ""
     };
     let has_audio = info.streams.iter().any(|s| s.codec_type == "audio");
 
     let mut filter_parts = vec![
         format!(
-            "[0:V:0]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps:.3},format=yuv420p[v0]"
+            "[0:V:0]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps:.3}{v0_trim},format=yuv420p[v0]"
         ),
         format!(
             "[1:V:0]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps:.3},format=yuv420p[v1]"
@@ -154,7 +165,7 @@ pub fn build_prepend_opening_args(
 
     if has_audio {
         filter_parts.push(format!(
-            "anullsrc=r=48000:cl=stereo,atrim=duration={dur:.3}[a0]"
+            "anullsrc=r=48000:cl=stereo,atrim=duration={dur:.4}[a0]"
         ));
         filter_parts.push(
             "[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a1]".into(),
@@ -170,7 +181,7 @@ pub fn build_prepend_opening_args(
         "-framerate".into(),
         format!("{fps:.3}"),
         "-t".into(),
-        format!("{dur:.3}"),
+        format!("{input_t:.4}"),
         "-i".into(),
         image_path.to_string(),
         "-i".into(),
@@ -185,6 +196,255 @@ pub fn build_prepend_opening_args(
     }
     args.extend(codec_args(ext, encoders));
     Ok(args)
+}
+
+pub fn pick_matching_video_encoder(
+    codec_name: &str,
+    encoders: &HashSet<String>,
+) -> Option<&'static str> {
+    let candidates: &[&'static str] = match codec_name {
+        "h264" => &["libx264", "libopenh264", "h264_mf"],
+        "hevc" => &["libx265", "hevc_mf"],
+        "vp9" => &["libvpx-vp9"],
+        "vp8" => &["libvpx"],
+        "av1" => &["libsvtav1", "libaom-av1"],
+        "mpeg4" => &["mpeg4"],
+        _ => return None,
+    };
+    candidates.iter().copied().find(|c| encoders.contains(*c))
+}
+
+pub fn pick_matching_audio_encoder(
+    codec_name: &str,
+    encoders: &HashSet<String>,
+) -> Option<&'static str> {
+    let candidates: &[&'static str] = match codec_name {
+        "aac" => &["aac", "aac_mf"],
+        "mp3" => &["libmp3lame", "mp3_mf"],
+        "opus" => &["libopus"],
+        "vorbis" => &["libvorbis"],
+        "ac3" => &["ac3"],
+        "flac" => &["flac"],
+        _ => return None,
+    };
+    candidates.iter().copied().find(|c| encoders.contains(*c))
+}
+
+fn push_video_match_args(
+    args: &mut Vec<String>,
+    v_enc: &str,
+    ref_v: &ProbedStream,
+    pix_fmt: &str,
+) {
+    args.extend(["-c:v".into(), v_enc.into()]);
+    match v_enc {
+        "libx264" => {
+            args.extend(["-crf".into(), "18".into(), "-preset".into(), "fast".into()]);
+            if let Some(prof) = ref_v.profile.as_deref() {
+                let p_lower = prof.to_ascii_lowercase();
+                if p_lower.contains("baseline") {
+                    args.extend(["-profile:v".into(), "baseline".into()]);
+                } else if p_lower.contains("main") {
+                    args.extend(["-profile:v".into(), "main".into()]);
+                } else if p_lower.contains("high") {
+                    args.extend(["-profile:v".into(), "high".into()]);
+                }
+            }
+        }
+        "libx265" => {
+            args.extend(["-crf".into(), "22".into(), "-preset".into(), "fast".into()]);
+        }
+        "libvpx-vp9" => {
+            args.extend(["-crf".into(), "30".into(), "-b:v".into(), "0".into()]);
+        }
+        "libvpx" => {
+            args.extend(["-crf".into(), "30".into(), "-b:v".into(), "4M".into()]);
+        }
+        "libsvtav1" => {
+            args.extend(["-crf".into(), "28".into(), "-preset".into(), "8".into()]);
+        }
+        "libaom-av1" => {
+            args.extend(["-crf".into(), "30".into(), "-b:v".into(), "0".into()]);
+        }
+        "mpeg4" => {
+            args.extend(["-q:v".into(), "3".into()]);
+        }
+        _ => {
+            args.extend(["-b:v".into(), "8M".into()]);
+        }
+    }
+    args.extend(["-pix_fmt".into(), pix_fmt.to_string()]);
+}
+
+fn push_audio_match_args(args: &mut Vec<String>, a_enc: &str, ref_a: &ProbedStream) {
+    let sr = ref_a.sample_rate.unwrap_or(48000);
+    let ch = ref_a.channels.unwrap_or(2);
+    args.extend([
+        "-c:a".into(),
+        a_enc.into(),
+        "-ar".into(),
+        sr.to_string(),
+        "-ac".into(),
+        ch.to_string(),
+    ]);
+    if a_enc != "flac" {
+        args.extend(["-b:a".into(), "192k".into()]);
+    }
+}
+
+/// Encodes ONLY the opening image into a short clip matching `ref_info`'s exact
+/// video/audio streams so it can be losslessly concatenated without re-encoding
+/// the main video. Returns `None` when smart matching isn't possible.
+pub fn build_smart_intro_args(
+    ref_info: &ProbedMedia,
+    image_path: &str,
+    dur_sec: f64,
+    ext: &str,
+    encoders: &HashSet<String>,
+) -> Option<Vec<String>> {
+    if !Path::new(image_path).is_file() || ext.eq_ignore_ascii_case("mp3") {
+        return None;
+    }
+    if !copy_problems(ref_info, ext).is_empty() {
+        return None;
+    }
+    let ref_v = ref_info.streams.iter().find(|s| s.codec_type == "video")?;
+    let v_enc = pick_matching_video_encoder(&ref_v.codec_name, encoders)?;
+    let ref_a = ref_info.streams.iter().find(|s| s.codec_type == "audio");
+    let a_enc = if let Some(a) = ref_a {
+        Some(pick_matching_audio_encoder(&a.codec_name, encoders)?)
+    } else {
+        None
+    };
+
+    let w = (ref_v.width.unwrap_or(1920) / 2 * 2).max(2);
+    let h = (ref_v.height.unwrap_or(1080) / 2 * 2).max(2);
+    let fps = parse_fps_or_30(ref_v.fps.as_deref());
+    let pix_fmt = ref_v.pix_fmt.as_deref().unwrap_or("yuv420p");
+    let dur = if dur_sec.is_finite() {
+        dur_sec.clamp(0.5, 5.0)
+    } else {
+        1.5
+    };
+
+    let vf = format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps:.3},format={pix_fmt}"
+    );
+    let mut args = vec![
+        "-loop".into(),
+        "1".into(),
+        "-framerate".into(),
+        format!("{fps:.3}"),
+        "-t".into(),
+        format!("{dur:.3}"),
+        "-i".into(),
+        image_path.to_string(),
+    ];
+
+    if let Some(a) = ref_a {
+        let sr = a.sample_rate.unwrap_or(48000);
+        let ch = a.channels.unwrap_or(2);
+        let layout = if ch == 1 { "mono" } else { "stereo" };
+        args.extend([
+            "-f".into(),
+            "lavfi".into(),
+            "-t".into(),
+            format!("{dur:.3}"),
+            "-i".into(),
+            format!("anullsrc=r={sr}:cl={layout}"),
+        ]);
+    }
+
+    args.extend(["-map".into(), "0:V:0".into()]);
+    if ref_a.is_some() {
+        args.extend(["-map".into(), "1:a:0".into()]);
+    }
+    args.extend(["-vf".into(), vf]);
+    push_video_match_args(&mut args, v_enc, ref_v, pix_fmt);
+
+    if let (Some(a), Some(ae)) = (ref_a, a_enc) {
+        push_audio_match_args(&mut args, ae, a);
+    }
+
+    if ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov") {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    args.extend(["-shortest".into()]);
+    Some(args)
+}
+
+/// Encodes a single mismatched clip to match `ref_info`'s stream parameters for
+/// smart lossless concat joining. Returns `None` when smart matching isn't possible.
+pub fn build_smart_match_clip_args(
+    clip_info: &ProbedMedia,
+    clip_src: &str,
+    ref_info: &ProbedMedia,
+    ext: &str,
+    encoders: &HashSet<String>,
+) -> Option<Vec<String>> {
+    if !copy_problems(ref_info, ext).is_empty() {
+        return None;
+    }
+    if !clip_info.streams.iter().any(|s| s.codec_type == "video") {
+        return None;
+    }
+    let ref_v = ref_info.streams.iter().find(|s| s.codec_type == "video")?;
+    let v_enc = pick_matching_video_encoder(&ref_v.codec_name, encoders)?;
+    let ref_a = ref_info.streams.iter().find(|s| s.codec_type == "audio");
+    let a_enc = if let Some(a) = ref_a {
+        Some(pick_matching_audio_encoder(&a.codec_name, encoders)?)
+    } else {
+        None
+    };
+
+    let w = (ref_v.width.unwrap_or(1920) / 2 * 2).max(2);
+    let h = (ref_v.height.unwrap_or(1080) / 2 * 2).max(2);
+    let fps = parse_fps_or_30(ref_v.fps.as_deref());
+    let pix_fmt = ref_v.pix_fmt.as_deref().unwrap_or("yuv420p");
+
+    let vf = format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps:.3},format={pix_fmt}"
+    );
+    let mut args = vec!["-i".into(), clip_src.to_string()];
+
+    let clip_has_audio = clip_info.streams.iter().any(|s| s.codec_type == "audio");
+    let mut needs_null_audio = false;
+    if let Some(a) = ref_a {
+        if !clip_has_audio {
+            needs_null_audio = true;
+            let sr = a.sample_rate.unwrap_or(48000);
+            let ch = a.channels.unwrap_or(2);
+            let layout = if ch == 1 { "mono" } else { "stereo" };
+            let dur = clip_info.duration.unwrap_or(0.5).max(0.05);
+            args.extend([
+                "-f".into(),
+                "lavfi".into(),
+                "-t".into(),
+                format!("{dur:.3}"),
+                "-i".into(),
+                format!("anullsrc=r={sr}:cl={layout}"),
+            ]);
+        }
+    }
+
+    args.extend(["-map".into(), "0:V:0".into()]);
+    if ref_a.is_some() {
+        args.extend([
+            "-map".into(),
+            if needs_null_audio { "1:a:0" } else { "0:a:0" }.into(),
+        ]);
+    }
+    args.extend(["-vf".into(), vf]);
+    push_video_match_args(&mut args, v_enc, ref_v, pix_fmt);
+
+    if let (Some(a), Some(ae)) = (ref_a, a_enc) {
+        push_audio_match_args(&mut args, ae, a);
+    }
+
+    if ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov") {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    Some(args)
 }
 
 pub fn save_frame_png(
@@ -555,6 +815,57 @@ pub fn run_audio_tool_export(
         out_path,
         info.duration,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_cover_tool_export(
+    app: tauri::AppHandle,
+    runner: std::sync::Arc<JobRunnerState>,
+    ffmpeg_path: String,
+    ffprobe_path: String,
+    encoders: Vec<String>,
+    input_path: String,
+    cover: CoverInput,
+    output_stem: String,
+    output_dir: String,
+) -> Result<(), String> {
+    validate_windows_stem(&output_stem)?;
+    let info = probe_media(Path::new(&ffprobe_path), Path::new(&input_path))?;
+    if !info.streams.iter().any(|s| s.codec_type == "video") {
+        return Err("Video track is required to add a cover or thumbnail.".into());
+    }
+    if !Path::new(&cover.image_path).is_file() {
+        return Err("Selected image file was not found on disk.".into());
+    }
+    let ext = match info.ext.to_lowercase().as_str() {
+        "mkv" => "mkv",
+        "mov" => "mov",
+        _ => "mp4",
+    };
+    let target_folder = resolve_target_folder(&info.path, &output_dir)?;
+    let out_path = unique_path(&target_folder, &output_stem, ext, &HashSet::new());
+    let enc_set: HashSet<String> = encoders.into_iter().collect();
+
+    let (label, args, dur) = if cover.mode == "prepend" {
+        let args = build_prepend_opening_args(
+            &info,
+            &input_path,
+            &cover.image_path,
+            cover.duration_sec,
+            ext,
+            &enc_set,
+        )?;
+        (
+            "Adding thumbnail".to_string(),
+            args,
+            info.duration.map(|d| (d + cover.duration_sec).max(0.01)),
+        )
+    } else {
+        let args = build_attach_cover_args(&info, &input_path, &cover.image_path, ext)?;
+        ("Attaching cover art".to_string(), args, info.duration)
+    };
+
+    run_single_job(app, runner, ffmpeg_path, label, args, out_path, dur)
 }
 
 #[cfg(test)]

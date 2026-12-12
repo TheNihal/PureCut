@@ -23,7 +23,8 @@ use join::{extract_join_thumbnails, run_join_export, JoinThumbRequest};
 use runner::{run_convert_batch, ConvertJobInput, JobRunnerState};
 use settings::{load_settings, save_settings, PersistedAppSettings};
 use tools::{
-    run_audio_tool_export, run_compress_export, run_gif_export, save_frame_png, CoverInput,
+    run_audio_tool_export, run_compress_export, run_cover_tool_export, run_gif_export,
+    save_frame_png, CoverInput,
 };
 use trim::{
     build_lowres_proxy, run_trim_export, run_trim_segments_export, start_prepare_trim,
@@ -522,6 +523,32 @@ fn start_gif_cmd(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+fn start_cover_tool_cmd(
+    app: tauri::AppHandle,
+    runner: State<'_, Arc<JobRunnerState>>,
+    ffmpeg_path: String,
+    ffprobe_path: String,
+    encoders: Vec<String>,
+    input_path: String,
+    cover: CoverInput,
+    output_stem: String,
+    output_dir: String,
+) -> Result<(), String> {
+    run_cover_tool_export(
+        app,
+        runner.inner().clone(),
+        ffmpeg_path,
+        ffprobe_path,
+        encoders,
+        input_path,
+        cover,
+        output_stem,
+        output_dir,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn start_audio_tool_cmd(
     app: tauri::AppHandle,
     runner: State<'_, Arc<JobRunnerState>>,
@@ -664,6 +691,7 @@ pub fn run() {
             start_compress_cmd,
             start_gif_cmd,
             start_audio_tool_cmd,
+            start_cover_tool_cmd,
             extract_join_thumbnails_cmd,
             start_join_cmd,
             open_losslesscut_cmd,

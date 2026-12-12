@@ -356,6 +356,19 @@ export async function tauriStartGif(params: {
   await invoke("start_gif_cmd", params);
 }
 
+export async function tauriStartCoverTool(params: {
+  ffmpegPath: string;
+  ffprobePath: string;
+  encoders: string[];
+  inputPath: string;
+  cover: CoverInputPayload;
+  outputStem: string;
+  outputDir: string;
+}): Promise<void> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("start_cover_tool_cmd", params);
+}
+
 export async function tauriStartAudioTool(params: {
   ffmpegPath: string;
   ffprobePath: string;
@@ -373,7 +386,7 @@ export async function tauriStartAudioTool(params: {
 export async function pickImageFileDialog(): Promise<string | null> {
   const { open } = await import("@tauri-apps/plugin-dialog");
   const selected = await open({
-    title: "Choose cover / opening image",
+    title: "Choose cover / thumbnail image",
     multiple: false,
     directory: false,
     filters: [

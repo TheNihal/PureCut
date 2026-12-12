@@ -167,6 +167,22 @@ pub fn build_join_concat_args(
     args
 }
 
+pub fn longest_video_index(infos: &[ProbedMedia]) -> usize {
+    infos
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.streams.iter().any(|s| s.codec_type == "video"))
+        .max_by(|(idx_a, a), (idx_b, b)| {
+            let da = a.duration.unwrap_or(0.0);
+            let db = b.duration.unwrap_or(0.0);
+            da.partial_cmp(&db)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| idx_b.cmp(idx_a))
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(0)
+}
+
 pub fn join_encode_args(
     infos: &[ProbedMedia],
     sources: &[String],
@@ -176,7 +192,8 @@ pub fn join_encode_args(
     if infos.len() < 2 || infos.len() != sources.len() {
         return Err("Add at least two clips to join.".into());
     }
-    let first_video = infos[0]
+    let ref_idx = longest_video_index(infos);
+    let first_video = infos[ref_idx]
         .streams
         .iter()
         .find(|s| s.codec_type == "video")
@@ -383,16 +400,22 @@ pub fn run_join_export(
                         Ok(()) => {
                             let args = build_join_concat_args(&list_path, &working_infos[0], &ext);
                             temp_files.push(list_path);
-                            Ok(args)
+                            Ok(Some(args))
                         }
                         Err(e) => Err(format!("Failed to write concat list: {e}")),
                     }
                 } else {
+                    // Use filter_complex concat targeting the longest video's resolution/fps.
+                    // Avoids concat-demuxer (-c copy) bugs where mixing untouched MP4s with
+                    // freshly encoded clips doubles duration or breaks audio playback due to
+                    // mismatched timebases (tbn) and codec extradata.
                     join_encode_args(&working_infos, &working_sources, &ext, &enc_set)
+                        .map(Some)
                 };
 
                 match built_args {
-                    Ok(args) => {
+                    Ok(None) => {}
+                    Ok(Some(args)) => {
                         let job = PlannedJob {
                             label: if problems.is_empty() {
                                 format!("Joining {} clips", working_infos.len())

@@ -24,6 +24,7 @@ import {
   fmtTime,
   parseTime,
 } from "../utils/media";
+import { CoverImageCard } from "./CoverImageCard";
 import { OutputNameBar } from "./OutputNameBar";
 import { RecentFilesStrip } from "./RecentFilesStrip";
 
@@ -31,6 +32,7 @@ interface ToolsViewProps {
   state: ToolsScreenState;
   onChange: (patch: Partial<ToolsScreenState>) => void;
   onBrowseVideo: () => void;
+  onPickCoverImage: () => void;
   onClearVideo: () => void;
   recentFiles: RecentFileEntry[];
   onOpenRecent: (entry: RecentFileEntry) => void;
@@ -55,6 +57,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
   state,
   onChange,
   onBrowseVideo,
+  onPickCoverImage,
   onClearVideo,
   recentFiles,
   onOpenRecent,
@@ -127,9 +130,11 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
         ? `${video.stem}_compressed`
         : nextMode === "gif"
           ? `${video.stem}_clip`
-          : audioAction === "remove"
-            ? `${video.stem}_muted`
-            : `${video.stem}_audio`;
+          : nextMode === "cover"
+            ? `${video.stem}_thumbnail`
+            : audioAction === "remove"
+              ? `${video.stem}_muted`
+              : `${video.stem}_audio`;
     onChange({ subMode: nextMode, outputStem: stem });
   };
 
@@ -173,12 +178,13 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
       </div>
 
       {/* Sub-tool Selector */}
-      <div className="grid grid-cols-3 gap-2 shrink-0">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 shrink-0">
         {(
           [
             { id: "compress", label: "Compress Video", sub: "Presets or Target MB", icon: Gauge },
             { id: "gif", label: "Export GIF", sub: "Palette optimized", icon: Image },
-            { id: "audio", label: "Extract / Mute Audio", sub: "MP3, M4A, or lossless mute", icon: Music2 },
+            { id: "audio", label: "Extract / Mute Audio", sub: "MP3, M4A, or mute", icon: Music2 },
+            { id: "cover", label: "Add Thumbnail", sub: "Cover or intro frame", icon: Image },
           ] as const
         ).map((tab) => {
           const Icon = tab.icon;
@@ -541,6 +547,24 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           )}
         </div>
       )}
+
+      {subMode === "cover" && (
+        <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-4 space-y-3">
+          {!hasVideo ? (
+            <div className="text-[12.5px] text-[var(--warning)]">
+              Add Thumbnail requires a video track.
+            </div>
+          ) : (
+            <CoverImageCard
+              cover={state.cover}
+              format={video.ext === "mkv" || video.ext === "mov" ? video.ext : "mp4"}
+              busy={busy}
+              onPickImage={onPickCoverImage}
+              onChange={(cover) => onChange({ cover })}
+            />
+          )}
+        </div>
+      )}
     </div>
   );
 };
@@ -563,6 +587,10 @@ interface ToolsInspectorProps {
 export function getToolsOutputExt(state: ToolsScreenState): string {
   if (state.subMode === "compress") return state.compressFormat;
   if (state.subMode === "gif") return "gif";
+  if (state.subMode === "cover") {
+    const ext = (state.video?.ext || "mp4").toLowerCase();
+    return ext === "mkv" || ext === "mov" ? ext : "mp4";
+  }
   if (state.audioAction === "remove") return state.video?.ext || "mkv";
   return state.audioExtractFormat;
 }
