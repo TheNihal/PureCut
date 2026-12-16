@@ -100,6 +100,14 @@ pub fn join_differences(infos: &[ProbedMedia]) -> Vec<String> {
                         a.pix_fmt.as_deref().unwrap_or("unknown")
                     ));
                 }
+                let a_fps = parse_fps_clamped(a.fps.as_deref());
+                let b_fps = parse_fps_clamped(b.fps.as_deref());
+                if (a_fps - b_fps).abs() > 0.01 {
+                    problems.push(format!(
+                        "{}: frame rate is {:.3} fps, first file has {:.3} fps",
+                        info.file_name, b_fps, a_fps
+                    ));
+                }
             } else if a.codec_type == "audio" {
                 if a.codec_name != b.codec_name {
                     problems.push(format!(
@@ -544,6 +552,11 @@ mod tests {
         let diffs = join_differences(&[a.clone(), c]);
         assert!(diffs.iter().any(|d| d.contains("c.mp4") && d.contains("vp9")));
         assert!(diffs.iter().any(|d| d.contains("c.mp4") && d.contains("1280×720")));
+
+        let mut fast = sample_clip("fast.mp4", 1920, 1080, "h264", "High", Some(("aac", 48000, 2)), Some(10.0));
+        fast.streams[0].fps = Some("60/1".into());
+        let fps_diff = join_differences(&[a.clone(), fast]);
+        assert!(fps_diff.iter().any(|d| d.contains("frame rate")));
 
         let silent = sample_clip("silent.mp4", 1920, 1080, "h264", "High", None, Some(5.0));
         let track_diff = join_differences(&[a, silent]);

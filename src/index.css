@@ -9,28 +9,28 @@
 @layer base {
   :root {
     --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
-    --bg-window: rgba(20, 22, 28, 0.80);
-    --bg-sidebar: rgba(24, 27, 34, 0.58);
-    --bg-surface: #1b1e26;
-    --bg-surface-elevated: #232732;
-    --bg-surface-hover: #2a2f3d;
-    --bg-input: #14171e;
+    --bg-window: rgba(29, 30, 34, 0.98);
+    --bg-sidebar: rgba(34, 35, 40, 0.97);
+    --bg-surface: #25262b;
+    --bg-surface-elevated: #2d2e35;
+    --bg-surface-hover: #353740;
+    --bg-input: #1b1c20;
     --border-hairline: rgba(255, 255, 255, 0.08);
-    --border-strong: rgba(255, 255, 255, 0.14);
-    --text-primary: #f2f4f8;
-    --text-secondary: #9aa3b5;
-    --text-muted: #697285;
-    --accent: #0a84ff;
-    --accent-hover: #3399ff;
-    --accent-soft: rgba(10, 132, 255, 0.16);
-    --success: #30d158;
-    --success-soft: rgba(48, 209, 88, 0.14);
-    --warning: #ff9f0a;
-    --warning-soft: rgba(255, 159, 10, 0.15);
-    --danger: #ff453a;
-    --danger-soft: rgba(255, 69, 58, 0.15);
-    --shadow-card: 0 8px 24px rgba(0, 0, 0, 0.35), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
-    --shadow-sheet: 0 24px 64px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.1);
+    --border-strong: rgba(255, 255, 255, 0.15);
+    --text-primary: #e5e7eb;
+    --text-secondary: #a1a6b3;
+    --text-muted: #7c818e;
+    --accent: #6e6af6;
+    --accent-hover: #827ef8;
+    --accent-soft: rgba(110, 106, 246, 0.16);
+    --success: #34c77b;
+    --success-soft: rgba(52, 199, 123, 0.14);
+    --warning: #e5a53d;
+    --warning-soft: rgba(229, 165, 61, 0.14);
+    --danger: #e85d68;
+    --danger-soft: rgba(232, 93, 104, 0.15);
+    --shadow-card: 0 6px 20px rgba(0, 0, 0, 0.34), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+    --shadow-sheet: 0 22px 58px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.10);
   }
 
   html.light {
@@ -63,6 +63,8 @@
     background-color: var(--bg-window);
     color: var(--text-primary);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
     margin: 0;
   }
 

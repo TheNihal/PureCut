@@ -520,3 +520,140 @@ export async function pickOutputFolderDialog(): Promise<string | null> {
   });
   return typeof selected === "string" ? selected : null;
 }
+
+export interface ExifToolInfoPayload {
+  path: string;
+  version: string;
+  source: string;
+}
+
+export interface MetadataSetupPayload {
+  exiftool: ExifToolInfoPayload | null;
+  rejected: string[];
+  limitedMode: boolean;
+}
+
+export interface MetadataFilePayload {
+  path: string;
+  fileName: string;
+  ext: string;
+  sizeBytes: number;
+  kind: string;
+}
+
+export interface MetadataFindingPayload {
+  key: string;
+  group?: string;
+  label: string;
+  value: string;
+  sensitive: boolean;
+}
+
+export interface MetadataInspectPayload {
+  path: string;
+  findings: MetadataFindingPayload[];
+  error: string | null;
+}
+
+export interface MetadataCleanItemPayload {
+  path: string;
+  status: string;
+  outputPath: string | null;
+  removedCount: number;
+  remaining: MetadataFindingPayload[];
+  limitNote: string;
+  error: string | null;
+}
+
+export interface MetadataProgressPayload {
+  done: number;
+  total: number;
+  current: string;
+  phase: string;
+}
+
+export async function tauriMetadataSetup(): Promise<MetadataSetupPayload> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<MetadataSetupPayload>("metadata_setup_cmd");
+}
+
+export async function tauriMetadataLocate(path: string): Promise<MetadataSetupPayload> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<MetadataSetupPayload>("metadata_locate_cmd", { path });
+}
+
+export async function tauriMetadataInstall(): Promise<MetadataSetupPayload> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<MetadataSetupPayload>("metadata_install_cmd");
+}
+
+export async function tauriMetadataCancel(): Promise<void> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("metadata_cancel_cmd");
+}
+
+export async function tauriMetadataExpand(paths: string[]): Promise<MetadataFilePayload[]> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<MetadataFilePayload[]>("metadata_expand_cmd", { paths });
+}
+
+export async function tauriMetadataInspect(
+  paths: string[],
+  raw = false,
+  ffmpegPath = "",
+): Promise<MetadataInspectPayload[]> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<MetadataInspectPayload[]>("metadata_inspect_cmd", {
+    paths,
+    raw,
+    ffmpegPath,
+  });
+}
+
+export async function tauriMetadataClean(params: {
+  paths: string[];
+  mode: "light" | "deep";
+  outputDir: string;
+  preserveOrientation: boolean;
+  preserveIcc: boolean;
+  ffmpegPath: string;
+  raw?: boolean;
+}): Promise<MetadataCleanItemPayload[]> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<MetadataCleanItemPayload[]>("metadata_clean_cmd", params);
+}
+
+export async function pickMetadataFilesDialog(): Promise<string[]> {
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    title: "Choose files to clean metadata from",
+    multiple: true,
+    directory: false,
+  });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function pickMetadataFolderDialog(): Promise<string | null> {
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    title: "Choose a folder (subfolders included)",
+    multiple: false,
+    directory: true,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickExifToolExeDialog(): Promise<string | null> {
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    title: "Select exiftool.exe (exiftool_files folder must be beside it)",
+    multiple: false,
+    directory: false,
+    filters: [
+      { name: "ExifTool executable", extensions: ["exe"] },
+      { name: "All files", extensions: ["*"] },
+    ],
+  });
+  return typeof selected === "string" ? selected : null;
+}

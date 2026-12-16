@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   Combine,
+  Eraser,
   Loader2,
   Scissors,
   Upload,
@@ -10,6 +11,7 @@ import {
 import { ConvertInspector, ConvertView } from "./components/ConvertView";
 import { InspectorPanel, SlimBottomBar } from "./components/InspectorPanel";
 import { JoinInspector, JoinView } from "./components/JoinView";
+import { MetadataRemoverView } from "./components/MetadataRemoverView";
 import { LogDrawer, RenameSheet } from "./components/ProgressAndLog";
 import { SettingsSheet } from "./components/SettingsSheet";
 import { SetupScreen } from "./components/SetupScreen";
@@ -275,6 +277,7 @@ export function App() {
   );
   const [ffprobePath, setFfprobePath] = useState<string>("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [ffmpegError, setFfmpegError] = useState<string | null>(null);
 
   // Responsive breakpoints for 3-pane layout
@@ -364,15 +367,17 @@ export function App() {
     ffmpegReady && (inspectorOverlayMode ? overlayInspectorOpen : inspectorOpen);
 
   const appendLog = useCallback((level: LogEntry["level"], text: string) => {
-    setLogs((prev) => [
-      ...prev,
-      {
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        time: nowStamp(),
-        level,
-        text,
-      },
-    ]);
+    setLogs((prev) =>
+      [
+        ...prev,
+        {
+          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          time: nowStamp(),
+          level,
+          text,
+        },
+      ].slice(-500),
+    );
   }, []);
 
   const persistSnapshotRef = useRef({
@@ -893,7 +898,12 @@ export function App() {
                   ),
                 }));
               })
-              .catch(() => {});
+              .catch((err) => {
+                appendLog(
+                  "warn",
+                  `Could not load Join thumbnails (clips still added): ${String(err)}`,
+                );
+              });
           }
         }
       } catch (err) {
@@ -929,11 +939,13 @@ export function App() {
           const suffix =
             toolsState.subMode === "gif"
               ? "_clip"
-              : toolsState.subMode === "audio"
-                ? toolsState.audioAction === "remove"
-                  ? "_muted"
-                  : "_audio"
-                : "_compressed";
+              : toolsState.subMode === "cover"
+                ? "_thumbnail"
+                : toolsState.subMode === "audio"
+                  ? toolsState.audioAction === "remove"
+                    ? "_muted"
+                    : "_audio"
+                  : "_compressed";
           setToolsState((prev) => ({
             ...prev,
             video: media,
@@ -963,6 +975,10 @@ export function App() {
         void addJoinPaths([entry.path]);
       } else if (activeTab === "tools") {
         void loadToolsFile(entry.path);
+      } else if (activeTab === "metadata") {
+        window.dispatchEvent(
+          new CustomEvent("purecut-metadata-drop", { detail: [entry.path] }),
+        );
       } else {
         void addConvertPaths([entry.path]);
       }
@@ -997,6 +1013,10 @@ export function App() {
             void loadTrimFile(dropped[0]);
           } else if (activeTab === "join") {
             void addJoinPaths(dropped);
+          } else if (activeTab === "metadata") {
+            window.dispatchEvent(
+              new CustomEvent("purecut-metadata-drop", { detail: dropped }),
+            );
           } else if (activeTab === "tools") {
             void loadToolsFile(dropped[0]);
           } else {
@@ -1034,11 +1054,18 @@ export function App() {
         });
         setResolvedConvertMap(map);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          appendLog(
+            "warn",
+            `Could not resolve Convert output path(s); shown name may differ on export: ${String(err)}`,
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [inTauri, convertState.items, convertState.format, outputDir]);
+  }, [inTauri, convertState.items, convertState.format, outputDir, appendLog]);
 
   // Resolve real disk output path for Trim
   useEffect(() => {
@@ -1065,7 +1092,14 @@ export function App() {
       .then((res) => {
         if (!cancelled && res[0]) setResolvedTrimPath(res[0]);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          appendLog(
+            "warn",
+            `Could not resolve Trim output path; shown name may differ on export: ${String(err)}`,
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -1079,6 +1113,7 @@ export function App() {
     trimState.segments,
     trimState.exportMode,
     outputDir,
+    appendLog,
   ]);
 
   // Resolve real disk output path for Join
@@ -1100,11 +1135,18 @@ export function App() {
       .then((res) => {
         if (!cancelled && res[0]) setResolvedJoinPath(res[0]);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          appendLog(
+            "warn",
+            `Could not resolve Join output path; shown name may differ on export: ${String(err)}`,
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [inTauri, joinState.clips, joinState.outputStem, joinState.format, outputDir]);
+  }, [inTauri, joinState.clips, joinState.outputStem, joinState.format, outputDir, appendLog]);
 
   // Resolve real disk output path for Tools
   useEffect(() => {
@@ -1126,7 +1168,14 @@ export function App() {
       .then((res) => {
         if (!cancelled && res[0]) setResolvedToolsPath(res[0]);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          appendLog(
+            "warn",
+            `Could not resolve Tools output path; shown name may differ on export: ${String(err)}`,
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -1139,6 +1188,7 @@ export function App() {
     toolsState.audioAction,
     toolsState.audioExtractFormat,
     outputDir,
+    appendLog,
   ]);
 
   useEffect(() => {
@@ -1186,6 +1236,24 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        Boolean(target?.isContentEditable);
+      if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === "?") {
+        e.preventDefault();
+        setShortcutHelpOpen((open) => !open);
+        return;
+      }
+      if (shortcutHelpOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setShortcutHelpOpen(false);
+        }
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "i" || e.key === "I")) {
         e.preventDefault();
         toggleInspector();
@@ -1196,7 +1264,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [toggleInspector, toggleSidebar]);
+  }, [toggleInspector, toggleSidebar, shortcutHelpOpen]);
 
   useEffect(() => {
     if (inTauri) {
@@ -1447,16 +1515,13 @@ export function App() {
         stopTimer();
         setJob({
           state: "success",
-          label: "Saved",
+          label: "Preview only — no file created",
           progress: 100,
-          outputPath,
         });
-        setExistingFiles((prev) => {
-          const next = new Set(prev);
-          next.add(outputPath.toLowerCase());
-          return next;
-        });
-        appendLog("success", `Saved: ${outputPath}`);
+        appendLog(
+          "warn",
+          `[Preview only] No file was created. Download the desktop app to export: ${outputPath}`,
+        );
       } else {
         setJob((prev) => ({ ...prev, progress: pct }));
       }
@@ -1705,13 +1770,15 @@ export function App() {
           ? getReencodeUnsupportedReason(compressFormat, settings.encoders)
           : null;
       const toolError =
-        (subMode === "compress" || subMode === "gif") && !hasVideo
+        (subMode === "compress" || subMode === "gif" || subMode === "cover") && !hasVideo
           ? "Selected file has no video stream"
           : subMode === "gif" && gifEnd <= gifStart
             ? "GIF end time must be after start time"
             : subMode === "audio" && audioAction === "extract" && !hasAudio
               ? "Selected file has no audio stream"
-              : null;
+              : subMode === "cover" && !toolsState.cover
+                ? "Choose a cover image first"
+                : null;
       const resolved =
         resolvedToolsPath ??
         resolveOutputPath(
@@ -1727,7 +1794,9 @@ export function App() {
             ? audioAction === "extract"
               ? `Extract ${audioExtractFormat.toUpperCase()}`
               : "Remove Audio"
-            : "Compress Video";
+            : subMode === "cover"
+              ? "Add Thumbnail"
+              : "Compress Video";
       return {
         title: "Tools Inspector",
         summary: `${actionLabel} · ${ext.toUpperCase()}`,
@@ -1896,6 +1965,17 @@ export function App() {
   };
 
   const exportConfig = (() => {
+    if (activeTab === "metadata") {
+      return {
+        title: "Metadata Remover",
+        summary: "Batch · Light / Deep clean",
+        label: "Clean Metadata",
+        icon: <Eraser className="w-4 h-4" />,
+        disabled: true,
+        disabledReason: "Use Clean in the Metadata Remover workspace",
+        onExport: () => {},
+      };
+    }
     if (activeTab === "trim") {
       const {
         video,
@@ -2059,7 +2139,7 @@ export function App() {
               ffmpegPath: settings.ffmpegPath,
               ffprobePath,
               encoders: settings.encoders,
-              items: items.map((item) => ({
+              items: validItems.map((item) => ({
                 inputPath: item.media.path,
                 outputStem: item.outputStem,
                 outputDir,
@@ -2133,13 +2213,15 @@ export function App() {
           ? getReencodeUnsupportedReason(compressFormat, settings.encoders)
           : null;
       const toolError =
-        (subMode === "compress" || subMode === "gif") && !hasVideo
+        (subMode === "compress" || subMode === "gif" || subMode === "cover") && !hasVideo
           ? "Selected file has no video stream"
           : subMode === "gif" && gifEnd <= gifStart
             ? "GIF end time must be after start time"
             : subMode === "audio" && audioAction === "extract" && !hasAudio
               ? "Selected file has no audio stream"
-              : null;
+              : subMode === "cover" && !toolsState.cover
+                ? "Choose a cover image first"
+                : null;
       const resolved =
         resolvedToolsPath ??
         resolveOutputPath(
@@ -2155,7 +2237,9 @@ export function App() {
             ? audioAction === "extract"
               ? `Extract ${audioExtractFormat.toUpperCase()}`
               : "Remove Audio"
-            : "Compress Video";
+            : subMode === "cover"
+              ? "Add Thumbnail"
+              : "Compress Video";
       return {
         title: "Tools Inspector",
         summary: `${actionLabel} · ${ext.toUpperCase()}`,
@@ -2291,7 +2375,9 @@ export function App() {
           ? `${convertState.items.length} file${convertState.items.length === 1 ? "" : "s"} queued`
           : activeTab === "tools"
             ? toolsState.video?.fileName ?? "Compress, GIF & Audio"
-            : `${joinState.clips.length} clip${joinState.clips.length === 1 ? "" : "s"} in order`;
+            : activeTab === "metadata"
+              ? "Light / Deep clean, batch"
+              : `${joinState.clips.length} clip${joinState.clips.length === 1 ? "" : "s"} in order`;
 
   return (
     <div
@@ -2558,6 +2644,21 @@ export function App() {
                       isLiveTauri={inTauri}
                     />
                   )}
+
+                  <div
+                    className={
+                      activeTab === "metadata"
+                        ? "flex-1 min-h-0 flex flex-col gap-3 p-3 overflow-y-auto"
+                        : "hidden"
+                    }
+                  >
+                    <MetadataRemoverView
+                      isLiveTauri={inTauri}
+                      busy={busy}
+                      ffmpegPath={settings.ffmpegPath}
+                      defaultOutputDir={outputDir}
+                    />
+                  </div>
                 </>
               )}
             </main>
@@ -2696,6 +2797,13 @@ export function App() {
                   />
                 )}
 
+                {activeTab === "metadata" && (
+                  <div className="rounded-xl bg-[var(--bg-surface-elevated)]/50 border border-[var(--border-hairline)] p-3 space-y-1.5 text-[12px]">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Metadata Remover</div>
+                    <p className="text-[var(--text-secondary)]">Batch, Light/Deep and the before/after report are in the workspace. Cleaned copies only — originals stay untouched.</p>
+                  </div>
+                )}
+
                 {activeTab === "tools" && (
                   <ToolsInspector
                     state={toolsState}
@@ -2804,6 +2912,62 @@ export function App() {
         ffmpegError={ffmpegError}
       />
 
+      {/* Keyboard Shortcut Help (? key) */}
+      {shortcutHelpOpen && (
+        <div
+          data-shortcut-help="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm p-4"
+          onClick={() => setShortcutHelpOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Keyboard shortcuts"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md max-h-[calc(100vh-2rem)] overflow-y-auto rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-[var(--shadow-sheet)] p-5"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                Keyboard shortcuts
+              </h2>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setShortcutHelpOpen(false)}
+                aria-label="Close keyboard shortcuts"
+                className="h-7 px-2 rounded-lg text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] ui-transition cursor-pointer"
+              >
+                Esc
+              </button>
+            </div>
+            {(
+              [
+                ["Everywhere", [["?", "Show / hide this help"], ["Ctrl+B", "Toggle sidebar"], ["Ctrl+I", "Toggle inspector"]]],
+                ["Trim (video loaded)", [["Space", "Play / pause"], ["I / O", "Set start / end at playhead"], [", / .", "Step one frame back / forward"], ["\u2190 / \u2192", "Seek 5s (Shift: 1s)"], ["Ctrl+Z", "Undo trim change"], ["Ctrl+Y or Ctrl+Shift+Z", "Redo trim change"]]],
+                ["Trim handles (focused)", [["\u2190 / \u2192", "Move handle 1s (Shift: 0.1s)"], ["Home / End", "Move handle to earliest / latest"]]],
+                ["Multi-Cut only", [["S", "Split at playhead"], ["K or Delete", "Keep / cut out active segment"]]],
+              ] as [string, [string, string][]][]
+            ).map(([group, rows]) => (
+              <div key={group} className="mt-4">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  {group}
+                </div>
+                <dl className="mt-1.5 space-y-1">
+                  {rows.map(([keys, label]) => (
+                    <div key={keys} className="flex items-center justify-between gap-4 text-[12px]">
+                      <dt className="shrink-0 rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                        {keys}
+                      </dt>
+                      <dd className="text-right text-[var(--text-secondary)]">{label}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Global Drag-Over Overlay */}
       {draggingOver && (
         <div className="fixed inset-0 z-50 bg-[var(--accent)]/15 backdrop-blur-xs border-2 border-dashed border-[var(--accent)] m-2 rounded-2xl flex flex-col items-center justify-center pointer-events-none">
@@ -2816,7 +2980,9 @@ export function App() {
                   ? "Drop two or more clips to add to Join"
                   : activeTab === "tools"
                     ? "Drop a file to load into Tools"
-                    : "Drop media files to add to Convert"}
+                    : activeTab === "metadata"
+                      ? "Drop files to add to Metadata Remover"
+                      : "Drop media files to add to Convert"}
             </span>
           </div>
         </div>

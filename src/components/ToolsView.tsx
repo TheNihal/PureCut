@@ -115,6 +115,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           </span>
         </button>
 
+
         <RecentFilesStrip recent={recentFiles} onOpenRecent={onOpenRecent} />
       </div>
     );
@@ -178,7 +179,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
       </div>
 
       {/* Sub-tool Selector */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 shrink-0">
+      <div className="flex flex-wrap gap-2 shrink-0">
         {(
           [
             { id: "compress", label: "Compress Video", sub: "Presets or Target MB", icon: Gauge },
@@ -195,7 +196,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
               type="button"
               disabled={busy}
               onClick={() => switchSubMode(tab.id)}
-              className={`rounded-xl border p-3 text-left flex items-start gap-2.5 ui-transition cursor-pointer disabled:opacity-50 ${
+              className={`flex-1 min-w-[180px] rounded-xl border p-3 text-left flex items-start gap-2.5 ui-transition cursor-pointer disabled:opacity-50 ${
                 active
                   ? "bg-[var(--accent-soft)] border-[var(--accent)]/50 ring-1 ring-[var(--accent)]/30"
                   : "bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)] border-[var(--border-hairline)]"
@@ -207,10 +208,10 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                 }`}
               />
               <div className="min-w-0">
-                <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
+                <div className="text-[12.5px] font-semibold text-[var(--text-primary)] leading-snug">
                   {tab.label}
                 </div>
-                <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                <div className="text-[11px] text-[var(--text-secondary)] leading-snug mt-0.5">
                   {tab.sub}
                 </div>
               </div>
@@ -226,7 +227,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
             <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
               Compression Preset
             </label>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="flex flex-wrap gap-2">
               {(
                 [
                   { id: "high", title: "High", desc: "Best quality (CRF 20)" },
@@ -240,14 +241,14 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                   type="button"
                   disabled={busy}
                   onClick={() => onChange({ compressPreset: p.id as CompressPreset })}
-                  className={`rounded-xl border p-2.5 text-left ui-transition cursor-pointer disabled:opacity-50 ${
+                  className={`flex-1 min-w-[140px] rounded-xl border p-2.5 text-left ui-transition cursor-pointer disabled:opacity-50 ${
                     compressPreset === p.id
                       ? "bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--text-primary)]"
                       : "bg-[var(--bg-input)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  <div className="text-[12.5px] font-semibold">{p.title}</div>
-                  <div className="text-[10.5px] text-[var(--text-muted)] mt-0.5">
+                  <div className="text-[12.5px] font-semibold leading-snug">{p.title}</div>
+                  <div className="text-[10.5px] text-[var(--text-muted)] leading-snug mt-0.5">
                     {p.desc}
                   </div>
                 </button>
@@ -548,6 +549,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
         </div>
       )}
 
+
       {subMode === "cover" && (
         <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-4 space-y-3">
           {!hasVideo ? (
@@ -631,7 +633,9 @@ export const ToolsInspector: React.FC<ToolsInspectorProps> = ({
                 : "Lossless Mute"
               : subMode === "gif"
                 ? "Animated GIF"
-                : `Compress (${state.compressPreset})`}
+                : subMode === "cover"
+                  ? "Add Thumbnail"
+                  : `Compress (${state.compressPreset})`}
           </span>
         </div>
         {subMode === "compress" && (

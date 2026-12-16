@@ -1,5 +1,6 @@
 pub mod ffmpeg;
 pub mod join;
+pub mod metadata;
 pub mod runner;
 pub mod settings;
 pub mod tools;
@@ -20,6 +21,11 @@ use ffmpeg::{
     GYAN_ESSENTIALS_SHA256_URL, GYAN_ESSENTIALS_ZIP_URL,
 };
 use join::{extract_join_thumbnails, run_join_export, JoinThumbRequest};
+use metadata::{
+    clean_batch, detect_exiftool, expand_paths, inspect_files, install_exiftool,
+    locate_exiftool, CleanOptions, MetadataCleanItem, MetadataController, MetadataFile,
+    MetadataInspect, MetadataSetup,
+};
 use runner::{run_convert_batch, ConvertJobInput, JobRunnerState};
 use settings::{load_settings, save_settings, PersistedAppSettings};
 use tools::{
@@ -124,6 +130,11 @@ fn save_settings_cmd(
     bounds: State<'_, Arc<WindowBoundsTracker>>,
 ) -> Result<(), String> {
     bounds.apply_to(&mut settings);
+    if settings.exiftool_path.is_none() {
+        let existing = load_settings();
+        settings.exiftool_path = existing.exiftool_path;
+        settings.exiftool_source = existing.exiftool_source;
+    }
     save_settings(&settings)
 }
 
@@ -631,6 +642,89 @@ fn start_join_cmd(
     )
 }
 
+
+#[tauri::command]
+fn metadata_setup_cmd() -> MetadataSetup {
+    detect_exiftool()
+}
+
+#[tauri::command]
+fn metadata_locate_cmd(path: String) -> Result<MetadataSetup, String> {
+    locate_exiftool(&path)
+}
+
+#[tauri::command]
+async fn metadata_install_cmd(
+    app: tauri::AppHandle,
+    ctrl: State<'_, Arc<MetadataController>>,
+) -> Result<MetadataSetup, String> {
+    let flag = ctrl.new_cancel_flag();
+    let res = install_exiftool(Some(&app), flag).await;
+    ctrl.clear_cancel();
+    res
+}
+
+#[tauri::command]
+fn metadata_cancel_cmd(ctrl: State<'_, Arc<MetadataController>>) {
+    ctrl.request_cancel();
+}
+
+#[tauri::command]
+async fn metadata_expand_cmd(paths: Vec<String>) -> Vec<MetadataFile> {
+    tauri::async_runtime::spawn_blocking(move || expand_paths(&paths))
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn metadata_inspect_cmd(
+    paths: Vec<String>,
+    raw: Option<bool>,
+    ffmpeg_path: Option<String>,
+) -> Vec<MetadataInspect> {
+    let use_raw = raw.unwrap_or(false);
+    let ff = ffmpeg_path.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || inspect_files(&paths, use_raw, &ff))
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn metadata_clean_cmd(
+    app: tauri::AppHandle,
+    ctrl: State<'_, Arc<MetadataController>>,
+    paths: Vec<String>,
+    mode: String,
+    output_dir: String,
+    preserve_orientation: bool,
+    preserve_icc: bool,
+    ffmpeg_path: String,
+    raw: Option<bool>,
+) -> Result<Vec<MetadataCleanItem>, String> {
+    if ctrl.running.swap(true, Ordering::SeqCst) {
+        return Err("Metadata cleaning is already running.".into());
+    }
+    let flag = ctrl.new_cancel_flag();
+    let opts = CleanOptions {
+        deep: mode == "deep",
+        output_dir,
+        preserve_orientation,
+        preserve_icc,
+        ffmpeg_path,
+        raw: raw.unwrap_or(false),
+    };
+    let ctrl_clone = ctrl.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        clean_batch(Some(&app), &paths, opts, flag)
+    })
+    .await
+    .map_err(|e| e.to_string());
+    ctrl_clone.running.store(false, Ordering::SeqCst);
+    ctrl_clone.clear_cancel();
+    result
+}
+
 #[tauri::command]
 fn set_window_theme_cmd(window: tauri::WebviewWindow, theme: String) -> Result<(), String> {
     let (target, mica) = match theme.as_str() {
@@ -652,6 +746,8 @@ pub fn run() {
     let runner_for_exit = runner_state.clone();
     let trim_prep = Arc::new(TrimPrepState::default());
     let trim_prep_for_exit = trim_prep.clone();
+    let metadata_ctrl = Arc::new(MetadataController::default());
+    let metadata_for_exit = metadata_ctrl.clone();
     let temp_ws = Arc::new(TempWorkspace::new());
     let temp_ws_for_exit = temp_ws.clone();
     let bounds_tracker = Arc::new(WindowBoundsTracker::default());
@@ -667,6 +763,7 @@ pub fn run() {
         .manage(runner_state)
         .manage(trim_prep)
         .manage(temp_ws)
+        .manage(metadata_ctrl)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
@@ -695,6 +792,13 @@ pub fn run() {
             extract_join_thumbnails_cmd,
             start_join_cmd,
             open_losslesscut_cmd,
+            metadata_setup_cmd,
+            metadata_locate_cmd,
+            metadata_install_cmd,
+            metadata_cancel_cmd,
+            metadata_expand_cmd,
+            metadata_inspect_cmd,
+            metadata_clean_cmd,
             set_window_theme_cmd,
         ])
         .setup(move |app| {
@@ -760,6 +864,7 @@ pub fn run() {
         if matches!(event, RunEvent::Exit) {
             bounds_for_exit.flush_to_disk();
             trim_prep_for_exit.cancel_all();
+            metadata_for_exit.request_cancel();
             runner_for_exit.cancel_and_cleanup();
             temp_ws_for_exit.cleanup();
         }

@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -6,6 +6,7 @@ import {
   DownloadCloud,
   FolderOpen,
   Keyboard,
+  Loader2,
   Monitor,
   Moon,
   RefreshCw,
@@ -18,7 +19,14 @@ import {
 } from "lucide-react";
 import { AppSettings, ThemeMode } from "../types/video";
 import { getEncoderCapabilities } from "../utils/media";
-import { isTauriRuntime } from "../utils/tauriBridge";
+import {
+  isTauriRuntime,
+  MetadataSetupPayload,
+  pickExifToolExeDialog,
+  tauriMetadataInstall,
+  tauriMetadataLocate,
+  tauriMetadataSetup,
+} from "../utils/tauriBridge";
 
 interface SettingsSheetProps {
   open: boolean;
@@ -49,6 +57,85 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   onChooseDefaultDir,
   ffmpegError,
 }) => {
+  const inTauri = isTauriRuntime();
+  const [exifSetup, setExifSetup] = useState<MetadataSetupPayload | null>(null);
+  const [exifBusy, setExifBusy] = useState(false);
+  const [exifError, setExifError] = useState<string | null>(null);
+  const [exifProgress, setExifProgress] = useState<string | null>(null);
+
+  const refreshExifTool = useCallback(async () => {
+    if (!inTauri) return;
+    setExifBusy(true);
+    setExifError(null);
+    try {
+      const s = await tauriMetadataSetup();
+      setExifSetup(s);
+      window.dispatchEvent(new CustomEvent("purecut-exiftool-updated", { detail: s }));
+    } catch (e) {
+      setExifError(`ExifTool detection failed: ${String(e)}`);
+    } finally {
+      setExifBusy(false);
+    }
+  }, [inTauri]);
+
+  useEffect(() => {
+    if (open && inTauri) {
+      void refreshExifTool();
+    }
+  }, [open, inTauri, refreshExifTool]);
+
+  useEffect(() => {
+    if (!open || !inTauri) return;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      const { listen } = await import("@tauri-apps/api/event");
+      unlisten = await listen<{ phase: string; percent: number }>(
+        "exiftool-install-progress",
+        (e) => setExifProgress(`${e.payload.phase} (${e.payload.percent}%)`),
+      );
+    })();
+    return () => {
+      unlisten?.();
+    };
+  }, [open, inTauri]);
+
+  const handleChooseExifTool = async () => {
+    if (!inTauri || exifBusy) return;
+    try {
+      const picked = await pickExifToolExeDialog();
+      if (!picked) return;
+      setExifBusy(true);
+      setExifError(null);
+      const s = await tauriMetadataLocate(picked);
+      setExifSetup(s);
+      window.dispatchEvent(new CustomEvent("purecut-exiftool-updated", { detail: s }));
+      if (!s.exiftool) {
+        setExifError(s.rejected.join("; ") || "Selected ExifTool was rejected.");
+      }
+    } catch (e) {
+      setExifError(String(e));
+    } finally {
+      setExifBusy(false);
+    }
+  };
+
+  const handleInstallExifTool = async () => {
+    if (!inTauri || exifBusy) return;
+    setExifBusy(true);
+    setExifError(null);
+    setExifProgress("starting…");
+    try {
+      const s = await tauriMetadataInstall();
+      setExifSetup(s);
+      window.dispatchEvent(new CustomEvent("purecut-exiftool-updated", { detail: s }));
+    } catch (e) {
+      setExifError(`ExifTool install failed: ${String(e)}`);
+    } finally {
+      setExifBusy(false);
+      setExifProgress(null);
+    }
+  };
+
   if (!open) return null;
 
   const caps = getEncoderCapabilities(settings.encoders);
@@ -243,6 +330,92 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 </button>
               </div>
             )}
+          </section>
+
+          {/* ExifTool Installation (Metadata Remover) */}
+          <section className="space-y-3 pt-4 border-t border-[var(--border-hairline)]">
+            <div className="flex items-center justify-between">
+              <label className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                ExifTool Installation (Metadata)
+              </label>
+              {!inTauri ? (
+                <span className="text-[11px] text-[var(--text-muted)]">Desktop only</span>
+              ) : exifSetup?.exiftool ? (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--success)]">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  ExifTool {exifSetup.exiftool.version} verified
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--warning)]">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  Not configured (Limited mode)
+                </span>
+              )}
+            </div>
+
+            <div className="rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)] p-3 space-y-2 text-[12px]">
+              <div className="flex items-start justify-between gap-3">
+                <span className="text-[var(--text-muted)] shrink-0">Path</span>
+                <span
+                  className="font-mono text-[11px] text-[var(--text-primary)] text-right break-all"
+                  title={exifSetup?.exiftool?.path || "None"}
+                >
+                  {exifSetup?.exiftool?.path || "No valid ExifTool 13.68+ active"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[var(--text-muted)]">Version</span>
+                <span className="font-mono text-[11px] text-[var(--text-primary)]">
+                  {exifSetup?.exiftool?.version || "—"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[var(--text-muted)]">Source</span>
+                <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                  {exifSetup?.exiftool?.source || "—"}
+                </span>
+              </div>
+            </div>
+
+            {(exifError || (exifSetup?.rejected && exifSetup.rejected.length > 0 && !exifSetup.exiftool)) && (
+              <div className="rounded-lg bg-[var(--danger-soft)] border border-[var(--danger)]/30 px-3 py-2 text-[11.5px] text-[var(--danger)] font-medium">
+                {exifError || exifSetup?.rejected.join("; ")}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!inTauri || exifBusy}
+                onClick={() => void refreshExifTool()}
+                className="h-8 px-3 rounded-lg bg-[var(--bg-surface-elevated)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-45 border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 ui-transition cursor-pointer"
+              >
+                <Search className="w-3.5 h-3.5 text-[var(--accent)]" />
+                Detect again
+              </button>
+              <button
+                type="button"
+                disabled={!inTauri || exifBusy}
+                onClick={() => void handleChooseExifTool()}
+                className="h-8 px-3 rounded-lg bg-[var(--bg-surface-elevated)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-45 border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 ui-transition cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                Choose manually
+              </button>
+              <button
+                type="button"
+                disabled={!inTauri || exifBusy}
+                onClick={() => void handleInstallExifTool()}
+                className="h-8 px-3 rounded-lg bg-[var(--accent-soft)] hover:brightness-110 disabled:opacity-45 border border-[var(--accent)]/30 text-[12px] font-medium text-[var(--accent)] flex items-center gap-1.5 ui-transition cursor-pointer"
+              >
+                {exifBusy && exifProgress ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <DownloadCloud className="w-3.5 h-3.5" />
+                )}
+                {exifProgress ? `Installing: ${exifProgress}` : "Reinstall / Update"}
+              </button>
+            </div>
           </section>
 
           {/* Appearance */}

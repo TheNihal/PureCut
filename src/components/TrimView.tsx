@@ -681,12 +681,39 @@ export const TrimView: React.FC<TrimStageProps> = ({
     [frameStep, seekTo],
   );
 
+  // Focused trim handles: Left/Right nudge 1s (Shift: 0.1s), Home/End to limits.
+  // Reuses applyStart/applyEnd, so clamping and undo snapshots behave as for I/O.
+  const handleTrimHandleKeyDown =
+    (which: "start" | "end") => (e: React.KeyboardEvent) => {
+      if (busy) return;
+      const step = e.shiftKey ? 0.1 : 1;
+      const current = which === "start" ? activeStart : activeEnd;
+      let next: number | null = null;
+      if (e.key === "ArrowLeft") next = current - step;
+      else if (e.key === "ArrowRight") next = current + step;
+      else if (e.key === "Home") next = which === "start" ? 0 : activeStart + 0.1;
+      else if (e.key === "End")
+        next = which === "start" ? activeEnd - 0.1 : duration;
+      if (next === null) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (which === "start") applyStart(next);
+      else applyEnd(next);
+    };
+
   // Keyboard shortcuts: Space play/pause, I/O start/end, ,/. frame step, Ctrl+Z/Y undo/redo, S/K/Delete in Multi-Cut, Left/Right seek
   useEffect(() => {
     if (!activeMedia) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (document.querySelector('[data-shortcut-help="true"]')) return;
+      // A focused trim handle owns Arrow/Home/End (see handleTrimHandleKeyDown).
+      if (
+        (e.target as HTMLElement | null)?.closest?.('[role="slider"]') &&
+        ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)
+      )
+        return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         const lower = e.key.toLowerCase();
         if (lower === "z" && e.shiftKey) {
@@ -1748,7 +1775,13 @@ export const TrimView: React.FC<TrimStageProps> = ({
                 <div
                   role="slider"
                   aria-label="Trim start handle"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.max(0, Math.round(duration))}
                   aria-valuenow={Math.round(activeStart)}
+                  aria-valuetext={fmtTime(activeStart)}
+                  aria-disabled={busy}
+                  tabIndex={busy ? -1 : 0}
+                  onKeyDown={handleTrimHandleKeyDown("start")}
                   style={{ left: `${startPct}%` }}
                   onMouseDown={(e) => {
                     e.stopPropagation();
@@ -1760,12 +1793,12 @@ export const TrimView: React.FC<TrimStageProps> = ({
                       dragModeRef.current = "start";
                     }
                   }}
-                  className={`absolute inset-y-0 -translate-x-1/2 w-3.5 cursor-ew-resize flex items-center justify-center z-20 shadow-md rounded-l-sm ${
+                  className={`absolute inset-y-0 -translate-x-1/2 w-3.5 cursor-ew-resize flex items-center justify-center z-20 shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-white/90 rounded-l-sm ${
                     multiCut
                       ? "bg-emerald-500 hover:bg-emerald-400"
                       : "bg-[var(--accent)] hover:bg-[var(--accent-hover)]"
                   }`}
-                  title="Drag start handle"
+                  title="Drag start handle, or focus and use arrow keys"
                 >
                   <div className="w-0.5 h-5 rounded-full bg-white/90" />
                 </div>
@@ -1773,7 +1806,13 @@ export const TrimView: React.FC<TrimStageProps> = ({
                 <div
                   role="slider"
                   aria-label="Trim end handle"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.max(0, Math.round(duration))}
                   aria-valuenow={Math.round(activeEnd)}
+                  aria-valuetext={fmtTime(activeEnd)}
+                  aria-disabled={busy}
+                  tabIndex={busy ? -1 : 0}
+                  onKeyDown={handleTrimHandleKeyDown("end")}
                   style={{ left: `${endPct}%` }}
                   onMouseDown={(e) => {
                     e.stopPropagation();
@@ -1785,12 +1824,12 @@ export const TrimView: React.FC<TrimStageProps> = ({
                       dragModeRef.current = "end";
                     }
                   }}
-                  className={`absolute inset-y-0 -translate-x-1/2 w-3.5 cursor-ew-resize flex items-center justify-center z-20 shadow-md rounded-r-sm ${
+                  className={`absolute inset-y-0 -translate-x-1/2 w-3.5 cursor-ew-resize flex items-center justify-center z-20 shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-white/90 rounded-r-sm ${
                     multiCut
                       ? "bg-emerald-500 hover:bg-emerald-400"
                       : "bg-[var(--accent)] hover:bg-[var(--accent-hover)]"
                   }`}
-                  title="Drag end handle"
+                  title="Drag end handle, or focus and use arrow keys"
                 >
                   <div className="w-0.5 h-5 rounded-full bg-white/90" />
                 </div>

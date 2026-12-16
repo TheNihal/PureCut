@@ -2,6 +2,7 @@ import React from "react";
 import {
   ArrowLeftRight,
   Combine,
+  Eraser,
   ExternalLink,
   FolderOpen,
   Maximize2,
@@ -48,6 +49,7 @@ const TAB_TITLES: Record<NavTab, string> = {
   convert: "Convert & Remux",
   join: "Join Clips",
   tools: "Quick Tools",
+  metadata: "Metadata Remover",
 };
 
 function isTauriRuntime(): boolean {
@@ -166,6 +168,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                     { id: "convert", label: "Convert", icon: ArrowLeftRight },
                     { id: "join", label: "Join", icon: Combine },
                     { id: "tools", label: "Tools", icon: Wrench },
+                    { id: "metadata", label: "Metadata", icon: Eraser },
                   ] as const
                 ).map((item) => {
                   const Icon = item.icon;

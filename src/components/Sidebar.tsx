@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   CheckCircle2,
   Combine,
+  Eraser,
   FolderCog,
   Scissors,
   Settings,
@@ -72,6 +73,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Wrench,
       badge: hasToolsVideo ? "1" : undefined,
     },
+    {
+      id: "metadata",
+      label: "Metadata Remover",
+      subtitle: "Light / Deep clean, batch",
+      icon: Eraser,
+    },
   ];
 
   const engineOk = Boolean(settings.ffmpegPath && settings.ffprobeFound);
@@ -135,7 +142,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         <div className="text-[13px] font-medium leading-tight">
                           {item.label}
                         </div>
-                        <div className="text-[11px] text-[var(--text-muted)] truncate leading-tight mt-0.5">
+                        <div className="text-[11px] text-[var(--text-muted)] leading-tight mt-0.5">
                           {item.subtitle}
                         </div>
                       </div>

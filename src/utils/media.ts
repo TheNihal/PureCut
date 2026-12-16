@@ -303,6 +303,17 @@ export function analyzeJoin(infos: MediaInfo[]): {
       getValue: (i) => firstStream(i, "video")?.pixFmt ?? "—",
     },
     {
+      label: "Frame rate",
+      key: "fps",
+      getValue: (i) => {
+        const raw = firstStream(i, "video")?.fps;
+        if (!raw) return "—";
+        const [num, den] = raw.split("/").map(Number);
+        const value = den ? num / den : num;
+        return Number.isFinite(value) ? `${value.toFixed(3)} fps` : "—";
+      },
+    },
+    {
       label: "Audio codec",
       key: "a_codec",
       getValue: (i) => firstStream(i, "audio")?.codecName.toUpperCase() ?? "No audio",
@@ -380,6 +391,17 @@ export function analyzeJoin(infos: MediaInfo[]): {
         mismatches.push({
           fileName: item.fileName,
           detail: `${item.fileName}: pixel format is ${v.pixFmt}, first file has ${baseV.pixFmt}`,
+        });
+      const fpsValue = (raw?: string) => {
+        if (!raw) return 30;
+        const [num, den] = raw.split("/").map(Number);
+        const value = den ? num / den : num;
+        return Number.isFinite(value) && value >= 1 && value <= 120 ? value : 30;
+      };
+      if (Math.abs(fpsValue(v.fps) - fpsValue(baseV.fps)) > 0.01)
+        mismatches.push({
+          fileName: item.fileName,
+          detail: `${item.fileName}: frame rate is ${fpsValue(v.fps).toFixed(3)} fps, first file has ${fpsValue(baseV.fps).toFixed(3)} fps`,
         });
     }
     if (baseA && a) {

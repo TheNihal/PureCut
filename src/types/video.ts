@@ -1,4 +1,4 @@
-export type NavTab = "trim" | "convert" | "join" | "tools";
+export type NavTab = "trim" | "convert" | "join" | "tools" | "metadata";
 
 export type ThemeMode = "dark" | "light" | "system";
 
@@ -187,6 +187,60 @@ export interface ConvertScreenState {
 }
 
 export type ToolSubMode = "compress" | "gif" | "audio" | "cover";
+
+export type MetadataCleanMode = "light" | "deep";
+
+export type MetadataFileKind = "image" | "video" | "audio" | "pdf" | "office" | "other";
+
+export type MetadataItemStatus =
+  | "pending"
+  | "inspecting"
+  | "ready"
+  | "cleaning"
+  | "done"
+  | "failed"
+  | "skipped";
+
+export interface MetadataFinding {
+  key: string;
+  group?: string;
+  label: string;
+  value: string;
+  sensitive: boolean;
+}
+
+export interface MetadataBatchItem {
+  id: string;
+  path: string;
+  fileName: string;
+  ext: string;
+  sizeBytes: number;
+  kind: MetadataFileKind;
+  status: MetadataItemStatus;
+  suggestedMode: MetadataCleanMode;
+  findings: MetadataFinding[];
+  outputPath?: string;
+  removedCount?: number;
+  remainingFindings?: MetadataFinding[];
+  limitNote?: string;
+  error?: string;
+}
+
+export interface MetadataScreenState {
+  items: MetadataBatchItem[];
+  mode: MetadataCleanMode;
+  outputDir: string;
+  preserveOrientation: boolean;
+  preserveIcc: boolean;
+}
+
+export const EMPTY_METADATA_STATE: MetadataScreenState = {
+  items: [],
+  mode: "light",
+  outputDir: "",
+  preserveOrientation: true,
+  preserveIcc: true,
+};
 export type CompressPreset = "high" | "balanced" | "small" | "target";
 export type AudioToolAction = "extract" | "remove";
 export type AudioExtractFormat = "mp3" | "m4a" | "flac" | "wav";

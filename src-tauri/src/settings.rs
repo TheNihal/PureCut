@@ -18,6 +18,10 @@ pub struct PersistedAppSettings {
     pub ffmpeg_path: Option<String>,
     pub ffmpeg_source: Option<String>,
     #[serde(default)]
+    pub exiftool_path: Option<String>,
+    #[serde(default)]
+    pub exiftool_source: Option<String>,
+    #[serde(default)]
     pub default_output_dir: String,
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -64,6 +68,8 @@ impl Default for PersistedAppSettings {
         Self {
             ffmpeg_path: None,
             ffmpeg_source: None,
+            exiftool_path: None,
+            exiftool_source: None,
             default_output_dir: String::new(),
             theme: default_theme(),
             reduce_motion: false,
@@ -81,6 +87,14 @@ impl Default for PersistedAppSettings {
 }
 
 pub fn app_data_root() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"));
+    base.map(|b| b.join("PureCut"))
+}
+
+fn legacy_app_data_root() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(not(target_os = "windows"))]
@@ -108,10 +122,17 @@ pub fn save_settings_to(path: &PathBuf, settings: &PersistedAppSettings) -> Resu
 }
 
 pub fn load_settings() -> PersistedAppSettings {
-    let Some(path) = settings_file_path() else {
-        return PersistedAppSettings::default();
-    };
-    load_settings_from(&path)
+    if let Some(path) = settings_file_path() {
+        if path.is_file() {
+            return load_settings_from(&path);
+        }
+    }
+    if let Some(legacy) = legacy_app_data_root().map(|r| r.join("settings.json")) {
+        if legacy.is_file() {
+            return load_settings_from(&legacy);
+        }
+    }
+    PersistedAppSettings::default()
 }
 
 pub fn save_settings(settings: &PersistedAppSettings) -> Result<(), String> {
@@ -138,6 +159,8 @@ mod tests {
         let s = PersistedAppSettings {
             ffmpeg_path: Some(r"C:\ffmpeg\bin\ffmpeg.exe".into()),
             ffmpeg_source: Some("Chosen manually".into()),
+            exiftool_path: Some(r"C:\exiftool\exiftool.exe".into()),
+            exiftool_source: Some("Chosen manually".into()),
             default_output_dir: r"D:\Exports".into(),
             theme: "dark".into(),
             reduce_motion: true,

@@ -15,7 +15,7 @@ use zip::ZipArchive;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
-#[cfg(target_os = "windows")]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const GYAN_ESSENTIALS_ZIP_URL: &str =
