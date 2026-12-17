@@ -2,12 +2,23 @@ name: Release Windows Build
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag_override:
+        description: "Optional tag (e.g. v0.2.0). Leave blank to use package.json version."
+        required: false
+        default: ""
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-windows:
@@ -26,6 +37,22 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Determine release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $ver = (Get-Content package.json | ConvertFrom-Json).version
+          $tag = if ("${{ github.event.inputs.tag_override }}".Trim()) {
+            "${{ github.event.inputs.tag_override }}".Trim()
+          } elseif ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            "${{ github.ref_name }}"
+          } else {
+            "v$ver"
+          }
+          "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Using release tag: $tag (app version: $ver)"
+
       - name: Install dependencies & run tests
         run: |
           npm ci
@@ -37,8 +64,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "PureCut ${{ github.ref_name }}"
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: "PureCut ${{ steps.meta.outputs.tag }}"
           releaseBody: |
             Windows 10/11 installer (NSIS + MSI) and portable executable for PureCut. First launch offers a one-click FFmpeg installer (~113 MB, SHA-256 verified) if FFmpeg isn't already installed.
 
@@ -47,12 +74,12 @@ jobs:
           prerelease: false
 
       - name: Upload portable exe & SHA256SUMS.txt
-        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ver = (Get-Content package.json | ConvertFrom-Json).version
+          $ver = "${{ steps.meta.outputs.ver }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
           $portable = "src-tauri\target\release\PureCut_${ver}_x64_portable.exe"
           Copy-Item "src-tauri\target\release\purecut.exe" $portable -Force
 
@@ -62,4 +89,5 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content -Encoding UTF8 "SHA256SUMS.txt"
 
-          gh release upload "${{ github.ref_name }}" $portable "SHA256SUMS.txt" --clobber
+          gh release upload "$tag" $portable "SHA256SUMS.txt" --clobber
+          gh release edit "$tag" --latest --prerelease=false --draft=false

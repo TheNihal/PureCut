@@ -1,6 +1,6 @@
 [package]
 name = "purecut"
-version = "0.1.0"
+version = "0.2.0"
 description = "PureCut by D4rk: fast lossless video trim, convert, and join utility"
 authors = ["D4rk"]
 edition = "2021"
