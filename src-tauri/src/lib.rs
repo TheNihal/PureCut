@@ -1,4 +1,5 @@
 pub mod ffmpeg;
+pub mod images;
 pub mod join;
 pub mod metadata;
 pub mod runner;
@@ -22,6 +23,7 @@ use ffmpeg::{
     GYAN_ESSENTIALS_SHA256_URL, GYAN_ESSENTIALS_ZIP_URL,
 };
 use join::{extract_join_thumbnails, run_join_export, JoinThumbRequest};
+use images::run_image_convert_batch;
 use metadata::{
     clean_batch, detect_exiftool, expand_paths, inspect_files, install_exiftool,
     locate_exiftool, CleanOptions, MetadataCleanItem, MetadataController, MetadataFile,
@@ -292,6 +294,32 @@ fn start_convert_cmd(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_image_convert_cmd(
+    app: tauri::AppHandle,
+    runner: State<'_, Arc<JobRunnerState>>,
+    ffmpeg_path: String,
+    ffprobe_path: String,
+    encoders: Vec<String>,
+    items: Vec<ConvertJobInput>,
+    ext: String,
+    quality: String,
+    keep_metadata: bool,
+) -> Result<(), String> {
+    run_image_convert_batch(
+        app,
+        runner.inner().clone(),
+        ffmpeg_path,
+        ffprobe_path,
+        encoders,
+        items,
+        ext,
+        quality,
+        keep_metadata,
+    )
+}
+
+#[tauri::command]
 fn cancel_jobs_cmd(runner: State<'_, Arc<JobRunnerState>>) {
     runner.cancel_and_cleanup();
 }
@@ -483,6 +511,7 @@ fn start_compress_cmd(
     preset: String,
     target_size_mb: f64,
     max_height: u32,
+    allow_upscale: Option<bool>,
     ext: String,
     output_stem: String,
     output_dir: String,
@@ -497,6 +526,7 @@ fn start_compress_cmd(
         preset,
         target_size_mb,
         max_height,
+        allow_upscale.unwrap_or(false),
         ext,
         output_stem,
         output_dir,
@@ -865,6 +895,7 @@ pub fn run() {
             probe_files_cmd,
             resolve_output_paths_cmd,
             start_convert_cmd,
+            start_image_convert_cmd,
             cancel_jobs_cmd,
             rename_output_cmd,
             show_in_folder_cmd,

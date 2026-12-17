@@ -6,14 +6,18 @@ import {
   buildSegmentsFromRange,
   copyProblems,
   createInitialSegments,
+  describeMedia,
   findNearestKeyframeBefore,
   findNextPlaybackStep,
   fmtTime,
   getCutRegions,
   getEncoderCapabilities,
+  getImageEncoderUnsupportedReason,
   getKeptSegments,
   getReencodeUnsupportedReason,
   getTotalKeptDuration,
+  isImageFilePath,
+  isImageMedia,
   parseTime,
   resolveOutputPath,
   splitSegmentsAt,
@@ -159,5 +163,45 @@ describe("Multi-segment trim helpers", () => {
     expect(built.segments[0]).toMatchObject({ start: 0, end: 15, keep: false });
     expect(built.segments[1]).toMatchObject({ start: 15, end: 75, keep: true });
     expect(built.segments[2]).toMatchObject({ start: 75, end: 100, keep: false });
+  });
+});
+
+describe("Image convert helpers", () => {
+  it("recognizes image extensions and describes images cleanly", () => {
+    expect(isImageFilePath("C:\\Photos\\hero.JPG")).toBe(true);
+    expect(isImageFilePath("C:\\Photos\\clip.mp4")).toBe(false);
+    const imgMedia = {
+      id: "img-1",
+      path: "C:\\Photos\\hero.png",
+      fileName: "hero.png",
+      stem: "hero",
+      ext: "png",
+      folder: "C:\\Photos",
+      duration: null,
+      startTime: 0,
+      sizeBytes: 512_000,
+      needsRemux: true,
+      previewColor: "from-slate-800 to-slate-900",
+      streams: [
+        {
+          codecType: "video" as const,
+          codecName: "png",
+          width: 1920,
+          height: 1080,
+          pixFmt: "rgba",
+        },
+      ],
+    };
+    expect(isImageMedia(imgMedia)).toBe(true);
+    expect(describeMedia(imgMedia)).toBe("PNG 1920×1080 · rgba");
+  });
+
+  it("gates WebP and AVIF image formats by encoder availability", () => {
+    expect(getImageEncoderUnsupportedReason("png", ["libx264"])).toBeNull();
+    expect(getImageEncoderUnsupportedReason("jpg", ["libx264"])).toBeNull();
+    expect(getImageEncoderUnsupportedReason("webp", ["libx264"])).toContain("libwebp");
+    expect(getImageEncoderUnsupportedReason("avif", ["libx264"])).toContain("AVIF");
+    expect(getImageEncoderUnsupportedReason("avif", ["libaom-av1"])).toBeNull();
+    expect(getImageEncoderUnsupportedReason("avif", ["libsvtav1"])).toBeNull();
   });
 });

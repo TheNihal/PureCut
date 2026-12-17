@@ -511,6 +511,7 @@ pub fn build_compress_args(
     preset: &str,
     target_size_mb: f64,
     max_height: u32,
+    allow_upscale: bool,
     ext: &str,
     encoders: &HashSet<String>,
 ) -> Result<Vec<String>, String> {
@@ -519,9 +520,15 @@ pub fn build_compress_args(
     }
     let has_audio = info.streams.iter().any(|s| s.codec_type == "audio");
     let scale_filter = if max_height > 0 {
-        format!(
-            "scale=-2:'min(ih,{max_height})',scale=trunc(iw/2)*2:trunc(ih/2)*2"
-        )
+        if allow_upscale {
+            format!(
+                "scale=-2:{max_height}:flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            )
+        } else {
+            format!(
+                "scale=-2:'min(ih,{max_height})',scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            )
+        }
     } else {
         "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string()
     };
@@ -618,6 +625,7 @@ pub fn run_compress_export(
     preset: String,
     target_size_mb: f64,
     max_height: u32,
+    allow_upscale: bool,
     ext: String,
     output_stem: String,
     output_dir: String,
@@ -633,6 +641,7 @@ pub fn run_compress_export(
         &preset,
         target_size_mb,
         max_height,
+        allow_upscale,
         &ext,
         &enc_set,
     )?;
@@ -1016,13 +1025,26 @@ mod tests {
         let p_prep = probe_media(&real_fp, &out_prep).unwrap();
         assert!(p_prep.duration.unwrap_or(0.0) > 2.7);
 
-        // 3. Compress (small + target MB)
-        let mut comp_args = build_compress_args(&probed, &probed.path, "small", 10.0, 720, "mp4", &enc).unwrap();
+        // 3. Compress (small + downscale-cap vs forced upscale)
+        let mut comp_args = build_compress_args(&probed, &probed.path, "small", 10.0, 720, false, "mp4", &enc).unwrap();
         let out_comp = dir.join("compressed.mp4");
         comp_args.insert(0, "-y".into());
         comp_args.push(out_comp.to_string_lossy().into_owned());
         assert!(run_hidden(&real_ff, &comp_args.iter().map(String::as_str).collect::<Vec<_>>()).unwrap().status.success());
         assert!(out_comp.is_file());
+        let p_cap = probe_media(&real_fp, &out_comp).unwrap();
+        let cap_h = p_cap.streams.iter().find(|s| s.codec_type == "video").and_then(|s| s.height).unwrap_or(0);
+        let orig_h = probed.streams.iter().find(|s| s.codec_type == "video").and_then(|s| s.height).unwrap_or(0);
+        assert_eq!(cap_h, orig_h, "Cap 720p must keep smaller input height");
+
+        let mut up_args = build_compress_args(&probed, &probed.path, "balanced", 10.0, 720, true, "mp4", &enc).unwrap();
+        let out_up = dir.join("upscaled_720.mp4");
+        up_args.insert(0, "-y".into());
+        up_args.push(out_up.to_string_lossy().into_owned());
+        assert!(run_hidden(&real_ff, &up_args.iter().map(String::as_str).collect::<Vec<_>>()).unwrap().status.success());
+        let p_up = probe_media(&real_fp, &out_up).unwrap();
+        let up_h = p_up.streams.iter().find(|s| s.codec_type == "video").and_then(|s| s.height).unwrap_or(0);
+        assert_eq!(up_h, 720, "Forced upscale must resize smaller video to 720p");
 
         // 4. GIF export
         let mut gif_args = build_gif_args(&probed.path, 0.0, 1.0, 10, 320).unwrap();

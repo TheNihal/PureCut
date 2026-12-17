@@ -4,6 +4,9 @@ export type ThemeMode = "dark" | "light" | "system";
 
 export type OutputFormat = "mkv" | "mp4" | "mov" | "webm" | "mp3";
 export type VideoFormat = "mkv" | "mp4" | "mov" | "webm";
+export type ImageFormat = "png" | "jpg" | "webp" | "bmp" | "tiff" | "avif";
+export type ImageQualityPreset = "high" | "balanced" | "small";
+export type ConvertMode = "media" | "image";
 
 export type CoverMode = "attach" | "prepend";
 
@@ -181,9 +184,13 @@ export interface TrimScreenState {
 }
 
 export interface ConvertScreenState {
+  mode: ConvertMode;
   items: ConvertItem[];
   focusedId: string | null;
   format: OutputFormat;
+  imageFormat: ImageFormat;
+  imageQuality: ImageQualityPreset;
+  keepMetadata: boolean;
   reencode: boolean;
   pattern: string;
   cover: CoverConfig | null;
@@ -253,7 +260,8 @@ export interface ToolsScreenState {
   subMode: ToolSubMode;
   compressPreset: CompressPreset;
   targetSizeMb: number;
-  maxHeight: 0 | 1080 | 720;
+  maxHeight: 0 | 480 | 720 | 1080 | 2160;
+  allowUpscale: boolean;
   compressFormat: "mp4" | "mkv";
   gifStart: number;
   gifEnd: number;

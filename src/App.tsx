@@ -61,9 +61,11 @@ import {
   createInitialSegments,
   firstStream,
   fmtTime,
+  getImageEncoderUnsupportedReason,
   getKeptSegments,
   getReencodeUnsupportedReason,
   getTotalKeptDuration,
+  isImageMedia,
   resolveOutputPath,
   validateWindowsFilename,
 } from "./utils/media";
@@ -117,6 +119,7 @@ import {
   tauriStartCompress,
   tauriStartConvert,
   tauriStartGif,
+  tauriStartImageConvert,
   tauriStartJoin,
   tauriStartTrimSegments,
   tauriStartupInit,
@@ -252,6 +255,7 @@ const EMPTY_TOOLS_STATE: ToolsScreenState = {
   compressPreset: "balanced",
   targetSizeMb: 25,
   maxHeight: 0,
+  allowUpscale: false,
   compressFormat: "mp4",
   gifStart: 0,
   gifEnd: 5,
@@ -357,13 +361,19 @@ export function App() {
   const trimGenRef = useRef<number>(0);
 
   const [convertState, setConvertState] = useState<ConvertScreenState>(() => ({
+    mode: "media",
     items: inTauri ? [] : MOCK_CONVERT_ITEMS,
     focusedId: inTauri ? null : (MOCK_CONVERT_ITEMS[0]?.id ?? null),
     format: "mkv",
+    imageFormat: "png",
+    imageQuality: "balanced",
+    keepMetadata: false,
     reencode: false,
     pattern: "{name}_{n}",
     cover: null,
   }));
+  const convertStateRef = useRef(convertState);
+  convertStateRef.current = convertState;
   const [joinState, setJoinState] = useState<JoinScreenState>(() =>
     inTauri ? EMPTY_JOIN_STATE : INITIAL_JOIN_STATE,
   );
@@ -830,8 +840,43 @@ export function App() {
 
   const addConvertPaths = useCallback(
     async (paths: string[]) => {
-      if (!paths.length) return;
       if (!inTauri) {
+        if (convertStateRef.current.mode === "image") {
+          const mockImg: ConvertItem = {
+            id: "mock-img-1",
+            outputStem: "cover_converted",
+            selected: false,
+            media: {
+              id: "mock-img-m1",
+              path: "F:\\Images\\cover.jpg",
+              fileName: "cover.jpg",
+              stem: "cover",
+              ext: "jpg",
+              folder: "F:\\Images",
+              duration: null,
+              startTime: 0,
+              sizeBytes: 1_250_000,
+              needsRemux: true,
+              previewColor: "from-slate-800 to-slate-900",
+              streams: [
+                {
+                  codecType: "video",
+                  codecName: "mjpeg",
+                  width: 1920,
+                  height: 1080,
+                  pixFmt: "yuvj420p",
+                },
+              ],
+            },
+          };
+          setConvertState((prev) => ({
+            ...prev,
+            items: [mockImg],
+            focusedId: mockImg.id,
+          }));
+          appendLog("info", "[Preview] Loaded sample image into Convert.");
+          return;
+        }
         setConvertState((prev) => ({
           ...prev,
           items: MOCK_CONVERT_ITEMS,
@@ -840,6 +885,7 @@ export function App() {
         appendLog("info", "[Preview] Loaded sample media files into Convert.");
         return;
       }
+      if (!paths.length) return;
       if (!ffprobePath) {
         appendLog("warn", "FFprobe is not ready yet.");
         return;
@@ -850,7 +896,7 @@ export function App() {
           appendLog("warn", msg);
         }
         if (res.probed.length > 0) {
-          const newItems: ConvertItem[] = res.probed.map((p) => {
+          const allNew: ConvertItem[] = res.probed.map((p) => {
             const media = toMediaInfo(p);
             return {
               id: media.id,
@@ -859,19 +905,43 @@ export function App() {
               selected: false,
             };
           });
+          const cur = convertStateRef.current;
+          const targetMode =
+            cur.items.length === 0
+              ? isImageMedia(allNew[0].media)
+                ? "image"
+                : "media"
+              : cur.mode;
+          const matching = allNew.filter(
+            (i) => (isImageMedia(i.media) ? "image" : "media") === targetMode,
+          );
+          const rejectedCount = allNew.length - matching.length;
+          if (rejectedCount > 0) {
+            appendLog(
+              "warn",
+              `Skipped ${rejectedCount} ${targetMode === "image" ? "video/audio" : "image"} file(s) — Convert cannot mix videos and images in one batch. Clear the queue or switch modes.`,
+            );
+          }
+          if (matching.length === 0) {
+            return;
+          }
           setConvertState((prev) => ({
             ...prev,
-            items: [...prev.items, ...newItems],
-            focusedId: prev.focusedId ?? newItems[0].id,
+            mode: prev.items.length === 0 ? targetMode : prev.mode,
+            items: [...prev.items, ...matching],
+            focusedId: prev.focusedId ?? matching[0].id,
           }));
           recordRecentFiles(
-            newItems.map((i) => ({ path: i.media.path, fileName: i.media.fileName })),
+            matching.map((i) => ({ path: i.media.path, fileName: i.media.fileName })),
             "convert",
           );
           if (activeTab !== "convert") {
             setActiveTab("convert");
           }
-          appendLog("info", `Added ${newItems.length} file(s) to Convert queue.`);
+          appendLog(
+            "info",
+            `Added ${matching.length} ${targetMode === "image" ? "image" : "file"}(s) to Convert queue.`,
+          );
         }
       } catch (err) {
         appendLog("error", `Failed to inspect dropped files: ${String(err)}`);
@@ -978,9 +1048,13 @@ export function App() {
                     ? "_muted"
                     : "_audio"
                   : "_compressed";
+          const origMb = media.sizeBytes / (1024 * 1024);
+          const smartTargetMb =
+            origMb > 0 ? Math.max(1, Math.min(25, Math.floor(origMb * 0.6))) : 10;
           setToolsState((prev) => ({
             ...prev,
             video: media,
+            targetSizeMb: smartTargetMb,
             gifStart: 0,
             gifEnd: Math.min(10, Math.max(1, media.duration ?? 5)),
             outputStem: `${media.stem}${suffix}`,
@@ -1069,10 +1143,12 @@ export function App() {
       return;
     }
     let cancelled = false;
+    const ext =
+      convertState.mode === "image" ? convertState.imageFormat : convertState.format;
     const reqs = convertState.items.map((item) => ({
       folder: outputDir || item.media.folder,
       stem: item.outputStem || "output",
-      ext: convertState.format,
+      ext,
     }));
     void tauriResolveOutputPaths(reqs)
       .then((res) => {
@@ -1097,7 +1173,15 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [inTauri, convertState.items, convertState.format, outputDir, appendLog]);
+  }, [
+    inTauri,
+    convertState.items,
+    convertState.mode,
+    convertState.format,
+    convertState.imageFormat,
+    outputDir,
+    appendLog,
+  ]);
 
   // Resolve real disk output path for Trim
   useEffect(() => {
@@ -1981,151 +2065,6 @@ export function App() {
   };
 
   const startRealJoinExport = (allowReencode: boolean) => {
-    if (activeTab === "tools") {
-      const {
-        video,
-        subMode,
-        compressPreset,
-        targetSizeMb,
-        maxHeight,
-        compressFormat,
-        gifStart,
-        gifEnd,
-        gifFps,
-        gifWidth,
-        audioAction,
-        audioExtractFormat,
-        outputStem,
-      } = toolsState;
-      const ext = getToolsOutputExt(toolsState);
-      if (!video) {
-        return {
-          title: "Tools Inspector",
-          summary: "No file loaded",
-          label: "Export",
-          icon: <Wrench className="w-4 h-4" />,
-          disabled: true,
-          disabledReason: "Load a file first",
-          onExport: () => {},
-        };
-      }
-      const hasVideo = Boolean(firstStream(video, "video"));
-      const hasAudio = Boolean(firstStream(video, "audio"));
-      const nameError = validateWindowsFilename(outputStem);
-      const reencodeUnsupported =
-        subMode === "compress"
-          ? getReencodeUnsupportedReason(compressFormat, settings.encoders)
-          : null;
-      const toolError =
-        (subMode === "compress" || subMode === "gif" || subMode === "cover") && !hasVideo
-          ? "Selected file has no video stream"
-          : subMode === "gif" && gifEnd <= gifStart
-            ? "GIF end time must be after start time"
-            : subMode === "audio" && audioAction === "extract" && !hasAudio
-              ? "Selected file has no audio stream"
-              : subMode === "cover" && !toolsState.cover
-                ? "Choose a cover image first"
-                : null;
-      const resolved =
-        resolvedToolsPath ??
-        resolveOutputPath(
-          outputDir || video.folder,
-          outputStem || "output",
-          ext,
-          existingFiles,
-        );
-      const actionLabel =
-        subMode === "gif"
-          ? "Export GIF"
-          : subMode === "audio"
-            ? audioAction === "extract"
-              ? `Extract ${audioExtractFormat.toUpperCase()}`
-              : "Remove Audio"
-            : subMode === "cover"
-              ? "Add Thumbnail"
-              : "Compress Video";
-      return {
-        title: "Tools Inspector",
-        summary: `${actionLabel} · ${ext.toUpperCase()}`,
-        label: actionLabel,
-        icon: <Wrench className="w-4 h-4" />,
-        disabled: Boolean(nameError || reencodeUnsupported || toolError),
-        disabledReason: toolError || reencodeUnsupported || nameError || undefined,
-        onExport: () => {
-          if (inTauri) {
-            setJob({ state: "running", label: `${actionLabel}…`, progress: 0 });
-            const handleErr = (err: unknown) => {
-              const msg = err instanceof Error ? err.message : String(err);
-              setJob({
-                state: "error",
-                label: "Failed",
-                progress: 0,
-                errorMessage: msg,
-              });
-              appendLog("error", msg);
-            };
-            if (subMode === "compress") {
-              void tauriStartCompress({
-                ffmpegPath: settings.ffmpegPath,
-                ffprobePath,
-                encoders: settings.encoders,
-                inputPath: video.path,
-                preset: compressPreset,
-                targetSizeMb,
-                maxHeight,
-                ext: compressFormat,
-                outputStem: outputStem || `${video.stem}_compressed`,
-                outputDir,
-              }).catch(handleErr);
-            } else if (subMode === "gif") {
-              void tauriStartGif({
-                ffmpegPath: settings.ffmpegPath,
-                ffprobePath,
-                inputPath: video.path,
-                start: gifStart,
-                end: gifEnd,
-                fps: gifFps,
-                width: gifWidth,
-                outputStem: outputStem || `${video.stem}_clip`,
-                outputDir,
-              }).catch(handleErr);
-            } else if (subMode === "cover" && toolsState.cover) {
-              void tauriStartCoverTool({
-                ffmpegPath: settings.ffmpegPath,
-                ffprobePath,
-                encoders: settings.encoders,
-                inputPath: video.path,
-                cover: {
-                  imagePath: toolsState.cover.imagePath,
-                  mode: toolsState.cover.mode,
-                  durationSec: toolsState.cover.durationSec,
-                },
-                outputStem: outputStem || `${video.stem}_thumbnail`,
-                outputDir,
-              }).catch(handleErr);
-            } else {
-              void tauriStartAudioTool({
-                ffmpegPath: settings.ffmpegPath,
-                ffprobePath,
-                encoders: settings.encoders,
-                inputPath: video.path,
-                action: audioAction,
-                extractFormat: audioExtractFormat,
-                outputStem: outputStem || `${video.stem}_audio`,
-                outputDir,
-              }).catch(handleErr);
-            }
-            return;
-          }
-          runMockExport(
-            `${actionLabel} (${ext.toUpperCase()})`,
-            `-i "${video.path}" "${resolved.fullPath}"`,
-            resolved.fullPath,
-          );
-        },
-      };
-    }
-
     const { clips, format, outputStem } = joinState;
     setJob({
       state: "running",
@@ -2350,7 +2289,90 @@ export function App() {
     }
 
     if (activeTab === "convert") {
-      const { items, format, reencode } = convertState;
+      const {
+        mode,
+        items,
+        format,
+        imageFormat,
+        imageQuality,
+        keepMetadata,
+        reencode,
+      } = convertState;
+      if (mode === "image") {
+        const imageUnsupported = getImageEncoderUnsupportedReason(
+          imageFormat,
+          settings.encoders,
+        );
+        const taken = new Set<string>(existingFiles);
+        const validImages = items.filter((item) => {
+          const hasVisual = Boolean(firstStream(item.media, "video"));
+          const nameErr = validateWindowsFilename(item.outputStem);
+          const folder = outputDir || item.media.folder;
+          const res =
+            resolvedConvertMap[item.id] ??
+            resolveOutputPath(folder, item.outputStem || "output", imageFormat, taken);
+          taken.add(res.fullPath.toLowerCase());
+          return hasVisual && !nameErr;
+        });
+        return {
+          title: "Convert Inspector",
+          summary: `${validImages.length}/${items.length} ready · ${imageFormat.toUpperCase()}`,
+          label:
+            validImages.length > 0
+              ? `Convert ${validImages.length} image${validImages.length > 1 ? "s" : ""}`
+              : "Convert Images",
+          icon: <ArrowLeftRight className="w-4 h-4" />,
+          disabled: validImages.length === 0 || Boolean(imageUnsupported),
+          disabledReason:
+            imageUnsupported ||
+            (items.length === 0
+              ? "Add images first"
+              : "Fix invalid filenames to convert"),
+          onExport: () => {
+            if (inTauri) {
+              setJob({ state: "running", label: "Converting images…", progress: 0 });
+              void tauriStartImageConvert({
+                ffmpegPath: settings.ffmpegPath,
+                ffprobePath,
+                encoders: settings.encoders,
+                items: validImages.map((item) => ({
+                  inputPath: item.media.path,
+                  outputStem: item.outputStem,
+                  outputDir,
+                })),
+                ext: imageFormat,
+                quality: imageQuality,
+                keepMetadata,
+              }).catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                setJob({
+                  state: "error",
+                  label: "Failed",
+                  progress: 0,
+                  errorMessage: msg,
+                });
+                appendLog("error", msg);
+              });
+              return;
+            }
+            const first = validImages[0];
+            if (!first) return;
+            const folder = outputDir || first.media.folder;
+            const out = resolveOutputPath(
+              folder,
+              first.outputStem || "output",
+              imageFormat,
+              existingFiles,
+            ).fullPath;
+            runMockExport(
+              `Converting ${validImages.length} image(s)`,
+              `-i "${first.media.path}" -frames:v 1 -update 1 "${out}"`,
+              out,
+            );
+          },
+        };
+      }
+
       const reencodeUnsupported = getReencodeUnsupportedReason(format, settings.encoders);
       const effectiveReencode = reencode && !reencodeUnsupported;
       const taken = new Set<string>(existingFiles);
@@ -2431,6 +2453,7 @@ export function App() {
         compressPreset,
         targetSizeMb,
         maxHeight,
+        allowUpscale,
         compressFormat,
         gifStart,
         gifEnd,
@@ -2516,6 +2539,7 @@ export function App() {
                 preset: compressPreset,
                 targetSizeMb,
                 maxHeight,
+                allowUpscale,
                 ext: compressFormat,
                 outputStem: outputStem || `${video.stem}_compressed`,
                 outputDir,

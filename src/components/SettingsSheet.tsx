@@ -679,7 +679,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
         {/* Sheet Footer */}
         <div className="flex items-center justify-between px-5 py-3 border-t border-[var(--border-hairline)] bg-[var(--bg-surface-elevated)]/40 shrink-0">
           <span className="text-[11px] text-[var(--text-muted)]">
-            PureCut by <span className="font-semibold text-[var(--text-secondary)]">D4rk</span> · v0.2.0
+            PureCut by <span className="font-semibold text-[var(--text-secondary)]">D4rk</span> · v{updateState?.currentVersion ?? "0.2.1"}
           </span>
           <button
             type="button"

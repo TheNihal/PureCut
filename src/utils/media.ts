@@ -1,5 +1,6 @@
 import {
   EncoderCapabilities,
+  ImageFormat,
   JoinCheckRow,
   JoinMismatch,
   MediaInfo,
@@ -7,6 +8,57 @@ import {
   StreamInfo,
   TrimSegment,
 } from "../types/video";
+
+export const IMAGE_FILE_EXTENSIONS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "bmp",
+  "tif",
+  "tiff",
+  "avif",
+  "heic",
+  "heif",
+  "gif",
+]);
+
+export function isImageExtension(ext: string): boolean {
+  return IMAGE_FILE_EXTENSIONS.has(ext.trim().toLowerCase().replace(/^\./, ""));
+}
+
+export function isImageFilePath(path: string): boolean {
+  const dot = path.lastIndexOf(".");
+  if (dot < 0) return false;
+  return isImageExtension(path.slice(dot + 1));
+}
+
+export function isImageMedia(info: Pick<MediaInfo, "ext" | "duration" | "streams">): boolean {
+  if (isImageExtension(info.ext)) return true;
+  const v = info.streams.find((s) => s.codecType === "video");
+  const hasAudio = info.streams.some((s) => s.codecType === "audio");
+  return Boolean(
+    v &&
+      !hasAudio &&
+      info.duration === null &&
+      ["png", "mjpeg", "webp", "bmp", "tiff", "gif"].includes(v.codecName),
+  );
+}
+
+export function getImageEncoderUnsupportedReason(
+  ext: ImageFormat,
+  encoders: string[],
+): string | null {
+  if (encoders.length === 0) return null;
+  const set = new Set(encoders);
+  if (ext === "webp" && !set.has("libwebp")) {
+    return "No WebP encoder (libwebp) in this FFmpeg build.";
+  }
+  if (ext === "avif" && !set.has("libaom-av1") && !set.has("libsvtav1")) {
+    return "No AVIF encoder (libaom-av1 or libsvtav1) in this FFmpeg build.";
+  }
+  return null;
+}
 
 // Container codec compatibility table for stream-copying
 export const COPY_OK: Record<
@@ -137,6 +189,15 @@ export function firstStream(info: MediaInfo, kind: "video" | "audio"): StreamInf
 export function describeMedia(info: MediaInfo): string {
   const parts: string[] = [];
   const v = firstStream(info, "video");
+  if (isImageMedia(info)) {
+    if (v) {
+      parts.push(`${v.codecName.toUpperCase()} ${v.width}×${v.height}`);
+      if (v.pixFmt) parts.push(v.pixFmt);
+    } else {
+      parts.push(info.ext.toUpperCase() || "IMAGE");
+    }
+    return parts.join(" · ");
+  }
   const a = firstStream(info, "audio");
   if (v) {
     parts.push(`${v.codecName.toUpperCase()} ${v.width}×${v.height}`);

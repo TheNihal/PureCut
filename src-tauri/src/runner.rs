@@ -208,7 +208,7 @@ pub(crate) fn run_ffmpeg_step(
     ok
 }
 
-fn execute_planned_jobs(
+pub(crate) fn execute_planned_jobs(
     app: tauri::AppHandle,
     runner: Arc<JobRunnerState>,
     ffmpeg_exe: PathBuf,

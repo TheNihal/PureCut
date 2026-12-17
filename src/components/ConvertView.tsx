@@ -4,12 +4,22 @@ import {
   AlertTriangle,
   CheckCircle2,
   FileVideo,
+  Film,
+  Image as ImageIcon,
   Plus,
   Trash2,
   Upload,
   Wand2,
 } from "lucide-react";
-import { ConvertScreenState, CoverConfig, OutputFormat, RecentFileEntry } from "../types/video";
+import {
+  ConvertMode,
+  ConvertScreenState,
+  CoverConfig,
+  ImageFormat,
+  ImageQualityPreset,
+  OutputFormat,
+  RecentFileEntry,
+} from "../types/video";
 import {
   applyBatchPattern,
   copyProblems,
@@ -17,7 +27,9 @@ import {
   firstStream,
   fmtSize,
   fmtTime,
+  getImageEncoderUnsupportedReason,
   getReencodeUnsupportedReason,
+  isImageMedia,
   resolveOutputPath,
   validateWindowsFilename,
 } from "../utils/media";
@@ -47,6 +59,7 @@ interface ConvertStageProps {
 
 export const ConvertView: React.FC<ConvertStageProps> = ({
   state,
+  onChange,
   onAddMockFiles,
   onFocusItem,
   onToggleSelect,
@@ -60,27 +73,72 @@ export const ConvertView: React.FC<ConvertStageProps> = ({
   onOpenRecent,
   busy,
 }) => {
-  const { items, focusedId, format, reencode } = state;
+  const { mode, items, focusedId, format, imageFormat, reencode } = state;
+  const isImage = mode === "image";
+  const activeExt = isImage ? imageFormat : format;
 
   const taken = new Set<string>(existingFiles);
   const resolvedList = items.map((item) => {
     const v = firstStream(item.media, "video");
     const a = firstStream(item.media, "audio");
-    const problems = reencode ? [] : copyProblems(item.media, format);
-    const noAudioForMp3 = format === "mp3" && !a;
+    const problems = isImage || reencode ? [] : copyProblems(item.media, format);
+    const noAudioForMp3 = !isImage && format === "mp3" && !a;
     const nameError = validateWindowsFilename(item.outputStem);
     const folder = outputDir || item.media.folder;
     const resolved =
       resolvedMap?.[item.id] ??
-      resolveOutputPath(folder, item.outputStem || "output", format, taken);
+      resolveOutputPath(folder, item.outputStem || "output", activeExt, taken);
     taken.add(resolved.fullPath.toLowerCase());
     return { item, video: v, problems, noAudioForMp3, nameError, resolved };
   });
 
   const selectedCount = items.filter((i) => i.selected).length;
 
+  const handleModeSwitch = (nextMode: ConvertMode) => {
+    if (nextMode === mode) return;
+    if (items.length > 0) {
+      onChange({ mode: nextMode, items: [], focusedId: null });
+    } else {
+      onChange({ mode: nextMode });
+    }
+  };
+
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2.5 p-3 overflow-hidden">
+      {/* Mode Switcher */}
+      <div className="flex items-center justify-between gap-2 shrink-0">
+        <div className="inline-flex p-1 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] gap-1">
+          {(
+            [
+              { id: "media", label: "Videos & Audio", icon: Film },
+              { id: "image", label: "Images (PNG / JPG / WebP)", icon: ImageIcon },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = mode === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                disabled={busy}
+                onClick={() => handleModeSwitch(tab.id)}
+                className={`h-7 px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 ui-transition cursor-pointer disabled:opacity-50 ${
+                  active
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/30"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+        <span className="text-[11px] text-[var(--text-muted)] hidden sm:inline">
+          Dropping {isImage ? "videos" : "images"} onto an empty queue switches automatically
+        </span>
+      </div>
+
       {/* Drop Zone */}
       <button
         type="button"
@@ -94,7 +152,9 @@ export const ConvertView: React.FC<ConvertStageProps> = ({
           </div>
           <div className="min-w-0">
             <div className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
-              Drop videos here to convert, or click to browse
+              {isImage
+                ? "Drop images here to convert (PNG, JPG, WebP, BMP, TIFF, AVIF), or click to browse"
+                : "Drop videos or images here to convert, or click to browse"}
             </div>
             <div className="text-[11px] text-[var(--text-secondary)] truncate">
               Click a row to inspect & rename · checkboxes select rows to remove
@@ -103,7 +163,7 @@ export const ConvertView: React.FC<ConvertStageProps> = ({
         </div>
         <span className="h-7 px-2.5 rounded-lg bg-[var(--bg-surface-elevated)] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1 shrink-0">
           <Plus className="w-3.5 h-3.5" />
-          Add files
+          {isImage ? "Add images" : "Add files"}
         </span>
       </button>
 
@@ -142,12 +202,18 @@ export const ConvertView: React.FC<ConvertStageProps> = ({
         {items.length === 0 ? (
           <div className="h-full min-h-[180px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]/40 flex flex-col items-center justify-center text-center p-6 gap-3">
             <div>
-              <FileVideo className="w-8 h-8 text-[var(--text-muted)] mb-2 mx-auto" />
+              {isImage ? (
+                <ImageIcon className="w-8 h-8 text-[var(--text-muted)] mb-2 mx-auto" />
+              ) : (
+                <FileVideo className="w-8 h-8 text-[var(--text-muted)] mb-2 mx-auto" />
+              )}
               <p className="text-[13px] font-medium text-[var(--text-secondary)]">
-                No files queued for conversion
+                {isImage ? "No images queued for conversion" : "No files queued for conversion"}
               </p>
               <p className="text-[12px] text-[var(--text-muted)] mt-0.5">
-                Drop video or audio files above, or click Add files to browse.
+                {isImage
+                  ? "Drop PNG, JPG, WebP, BMP, TIFF, AVIF, HEIC, or GIF images above."
+                  : "Drop video, audio, or image files above, or click Add files to browse."}
               </p>
             </div>
             {onOpenRecent && recentFiles.length > 0 && (
@@ -159,9 +225,13 @@ export const ConvertView: React.FC<ConvertStageProps> = ({
             ({ item, video, problems, noAudioForMp3, nameError, resolved }) => {
               const isFocused = item.id === focusedId;
               const oddDims =
+                !isImage &&
                 video?.width &&
                 video?.height &&
                 (video.width % 2 !== 0 || video.height % 2 !== 0);
+              const hasAlpha = Boolean(video?.pixFmt && /a/i.test(video.pixFmt));
+              const alphaToOpaque =
+                isImage && hasAlpha && (imageFormat === "jpg" || imageFormat === "bmp");
 
               return (
                 <div
@@ -201,9 +271,17 @@ export const ConvertView: React.FC<ConvertStageProps> = ({
                               Odd dims ({video?.width}×{video?.height})
                             </span>
                           )}
-                          {item.media.needsRemux && (
+                          {!isImage && item.media.needsRemux && (
                             <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface-elevated)] text-[var(--text-secondary)] text-[10px] font-medium">
                               No duration
+                            </span>
+                          )}
+                          {alphaToOpaque && (
+                            <span
+                              title="Transparent regions will be filled with a white background for JPG/BMP"
+                              className="px-1.5 py-0.5 rounded bg-[var(--bg-surface-elevated)] text-[var(--text-secondary)] text-[10px] font-medium"
+                            >
+                              Alpha → White BG
                             </span>
                           )}
                         </div>
@@ -211,7 +289,7 @@ export const ConvertView: React.FC<ConvertStageProps> = ({
                           {describeMedia(item.media)}
                         </div>
                         <div className="text-[11px] font-mono text-[var(--text-muted)] truncate">
-                          → {resolved.finalStem}.{format}
+                          → {resolved.finalStem}.{activeExt}
                           {nameError && (
                             <span className="ml-2 font-sans text-[var(--danger)]">
                               ({nameError})
@@ -222,7 +300,12 @@ export const ConvertView: React.FC<ConvertStageProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {noAudioForMp3 ? (
+                      {isImage ? (
+                        <span className="px-2 py-0.5 rounded-lg bg-[var(--success-soft)] text-[var(--success)] text-[11px] font-medium flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3" />
+                          Ready
+                        </span>
+                      ) : noAudioForMp3 ? (
                         <span className="px-2 py-0.5 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[11px] font-medium flex items-center gap-1">
                           <AlertCircle className="w-3 h-3" />
                           No audio
@@ -295,10 +378,31 @@ export const ConvertInspector: React.FC<ConvertInspectorProps> = ({
   encoders,
   busy,
 }) => {
-  const { items, focusedId, format, reencode, pattern, cover } = state;
+  const {
+    mode,
+    items,
+    focusedId,
+    format,
+    imageFormat,
+    imageQuality,
+    keepMetadata,
+    reencode,
+    pattern,
+    cover,
+  } = state;
+  const isImage = mode === "image";
+  const activeExt = isImage ? imageFormat : format;
   const focusedItem = items.find((i) => i.id === focusedId) ?? items[0] ?? null;
-  const reencodeUnsupported = getReencodeUnsupportedReason(format, encoders);
+  const focusedIsImage = focusedItem ? isImageMedia(focusedItem.media) : isImage;
+  const reencodeUnsupported = isImage
+    ? null
+    : getReencodeUnsupportedReason(format, encoders);
+  const imageEncoderUnsupported = isImage
+    ? getImageEncoderUnsupportedReason(imageFormat, encoders)
+    : null;
   const effectiveReencode = reencode && !reencodeUnsupported;
+  const showQuality =
+    isImage && (imageFormat === "jpg" || imageFormat === "webp" || imageFormat === "avif");
 
   const focusedVideo = focusedItem ? firstStream(focusedItem.media, "video") : undefined;
   const focusedAudio = focusedItem ? firstStream(focusedItem.media, "audio") : undefined;
@@ -324,24 +428,41 @@ export const ConvertInspector: React.FC<ConvertInspectorProps> = ({
               {focusedItem.media.fileName}
             </div>
             <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[11px] pt-1 border-t border-[var(--border-hairline)]">
-              <span className="text-[var(--text-muted)]">Video</span>
-              <span className="font-mono text-right text-[var(--text-primary)] truncate">
-                {focusedVideo
-                  ? `${focusedVideo.codecName.toUpperCase()} ${focusedVideo.width}×${focusedVideo.height}`
-                  : "None"}
-              </span>
-              <span className="text-[var(--text-muted)]">Audio</span>
-              <span className="font-mono text-right text-[var(--text-primary)] truncate">
-                {focusedAudio
-                  ? `${focusedAudio.codecName.toUpperCase()} ${focusedAudio.channels === 2 ? "Stereo" : focusedAudio.channels === 1 ? "Mono" : ""}`
-                  : "No audio"}
-              </span>
-              <span className="text-[var(--text-muted)]">Duration</span>
-              <span className="font-mono text-right text-[var(--text-primary)] tabular-nums">
-                {focusedItem.media.duration !== null
-                  ? fmtTime(focusedItem.media.duration)
-                  : "Unknown"}
-              </span>
+              {focusedIsImage ? (
+                <>
+                  <span className="text-[var(--text-muted)]">Image</span>
+                  <span className="font-mono text-right text-[var(--text-primary)] truncate">
+                    {focusedVideo
+                      ? `${focusedVideo.codecName.toUpperCase()} ${focusedVideo.width}×${focusedVideo.height}`
+                      : focusedItem.media.ext.toUpperCase()}
+                  </span>
+                  <span className="text-[var(--text-muted)]">Pixels</span>
+                  <span className="font-mono text-right text-[var(--text-primary)] truncate">
+                    {focusedVideo?.pixFmt ?? "—"}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="text-[var(--text-muted)]">Video</span>
+                  <span className="font-mono text-right text-[var(--text-primary)] truncate">
+                    {focusedVideo
+                      ? `${focusedVideo.codecName.toUpperCase()} ${focusedVideo.width}×${focusedVideo.height}`
+                      : "None"}
+                  </span>
+                  <span className="text-[var(--text-muted)]">Audio</span>
+                  <span className="font-mono text-right text-[var(--text-primary)] truncate">
+                    {focusedAudio
+                      ? `${focusedAudio.codecName.toUpperCase()} ${focusedAudio.channels === 2 ? "Stereo" : focusedAudio.channels === 1 ? "Mono" : ""}`
+                      : "No audio"}
+                  </span>
+                  <span className="text-[var(--text-muted)]">Duration</span>
+                  <span className="font-mono text-right text-[var(--text-primary)] tabular-nums">
+                    {focusedItem.media.duration !== null
+                      ? fmtTime(focusedItem.media.duration)
+                      : "Unknown"}
+                  </span>
+                </>
+              )}
               <span className="text-[var(--text-muted)]">Size</span>
               <span className="font-mono text-right text-[var(--text-primary)] tabular-nums">
                 {fmtSize(focusedItem.media.sizeBytes)}
@@ -354,7 +475,7 @@ export const ConvertInspector: React.FC<ConvertInspectorProps> = ({
             badgeText="This file only"
             stem={focusedItem.outputStem}
             onChangeStem={(val) => onUpdateItemStem(focusedItem.id, val)}
-            ext={format}
+            ext={activeExt}
             sourceFolder={focusedItem.media.folder}
             customOutputDir={outputDir}
             onChooseFolder={onChooseOutputDir}
@@ -366,7 +487,7 @@ export const ConvertInspector: React.FC<ConvertInspectorProps> = ({
         </div>
       ) : (
         <div className="rounded-xl bg-[var(--bg-surface-elevated)]/40 border border-[var(--border-hairline)] p-3 text-center text-[12px] text-[var(--text-muted)]">
-          Add files on the left and click any row to inspect its streams and edit its
+          Add {isImage ? "images" : "files"} on the left and click any row to inspect details and edit its
           individual output filename.
         </div>
       )}
@@ -378,76 +499,155 @@ export const ConvertInspector: React.FC<ConvertInspectorProps> = ({
             Batch Settings
           </span>
           <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-semibold">
-            Applies to all files
+            {isImage ? "Applies to all images" : "Applies to all files"}
           </span>
         </div>
 
-        {/* Format */}
-        <div className="space-y-1">
-          <div className="flex items-center justify-between text-[11px]">
-            <label className="font-medium text-[var(--text-secondary)]">
-              Output format
-            </label>
-            <span className="text-[10px] text-[var(--text-muted)]">Applies to all files</span>
-          </div>
-          <select
-            disabled={busy}
-            value={format}
-            onChange={(e) => {
-              const nextFmt = e.target.value as OutputFormat;
-              const patch: Partial<ConvertScreenState> = { format: nextFmt };
-              if (getReencodeUnsupportedReason(nextFmt, encoders)) {
-                patch.reencode = false;
-              }
-              onChange(patch);
-            }}
-            className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-          >
-            <option value="mkv">MKV (Default)</option>
-            <option value="mp4">MP4</option>
-            <option value="mov">MOV</option>
-            <option value="webm">WebM</option>
-            <option value="mp3">MP3 (Audio)</option>
-          </select>
-        </div>
+        {isImage ? (
+          <>
+            {/* Image Output Format */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <label className="font-medium text-[var(--text-secondary)]">
+                  Image format
+                </label>
+                <span className="text-[10px] text-[var(--text-muted)]">Applies to all</span>
+              </div>
+              <select
+                disabled={busy}
+                value={imageFormat}
+                onChange={(e) => onChange({ imageFormat: e.target.value as ImageFormat })}
+                className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                <option value="png">PNG (Lossless + Alpha)</option>
+                <option value="jpg">JPG (Photo / Small)</option>
+                <option value="webp">WebP (Web + Alpha)</option>
+                <option value="bmp">BMP (Uncompressed)</option>
+                <option value="tiff">TIFF (Print / Archive)</option>
+                <option value="avif">AVIF (Modern Compression)</option>
+              </select>
+              {imageEncoderUnsupported && (
+                <div className="text-[11px] text-[var(--warning)]">{imageEncoderUnsupported}</div>
+              )}
+            </div>
 
-        {/* Mode */}
-        <div className="space-y-1">
-          <div className="flex items-center justify-between text-[11px]">
-            <label className="font-medium text-[var(--text-secondary)]">Mode</label>
-            <span className="text-[10px] text-[var(--text-muted)]">Applies to all files</span>
-          </div>
-          <div className="grid grid-cols-1 gap-1 p-1 rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)]">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => onChange({ reencode: false })}
-              className={`h-7 px-2.5 rounded-lg text-[12px] font-medium text-left ui-transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
-                !effectiveReencode
-                  ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)]"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              Lossless copy (fast)
-            </button>
-            <button
-              type="button"
-              disabled={busy || Boolean(reencodeUnsupported)}
-              title={reencodeUnsupported ?? "Re-encode all files to target format"}
-              onClick={() => onChange({ reencode: true })}
-              className={`h-7 px-2.5 rounded-lg text-[12px] font-medium text-left ui-transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                effectiveReencode
-                  ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)]"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              Re-encode
-            </button>
-          </div>
-          {reencodeUnsupported && (
-            <div className="text-[11px] text-[var(--warning)]">{reencodeUnsupported}</div>
-          )}
-        </div>
+            {showQuality && (
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                  Quality
+                </label>
+                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)]">
+                  {(
+                    [
+                      { id: "high", label: "High" },
+                      { id: "balanced", label: "Balanced" },
+                      { id: "small", label: "Small" },
+                    ] as const
+                  ).map((q) => (
+                    <button
+                      key={q.id}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onChange({ imageQuality: q.id as ImageQualityPreset })}
+                      className={`h-7 rounded-lg text-[11.5px] font-medium ui-transition cursor-pointer disabled:opacity-50 ${
+                        imageQuality === q.id
+                          ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)]"
+                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {q.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-1 pt-0.5">
+              <label className="flex items-center gap-2 text-[11.5px] text-[var(--text-primary)] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  disabled={busy}
+                  checked={keepMetadata}
+                  onChange={(e) => onChange({ keepMetadata: e.target.checked })}
+                  className="w-3.5 h-3.5 accent-[var(--accent)] cursor-pointer"
+                />
+                <span>Keep EXIF / camera metadata</span>
+              </label>
+              <p className="text-[10.5px] text-[var(--text-muted)] leading-snug">
+                Auto-orients rotated photos. Strips EXIF/GPS by default; transparent PNG/WebP fills white onto JPG/BMP.
+              </p>
+            </div>
+          </>
+        ) : (
+          <>
+            {/* Format */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <label className="font-medium text-[var(--text-secondary)]">
+                  Output format
+                </label>
+                <span className="text-[10px] text-[var(--text-muted)]">Applies to all files</span>
+              </div>
+              <select
+                disabled={busy}
+                value={format}
+                onChange={(e) => {
+                  const nextFmt = e.target.value as OutputFormat;
+                  const patch: Partial<ConvertScreenState> = { format: nextFmt };
+                  if (getReencodeUnsupportedReason(nextFmt, encoders)) {
+                    patch.reencode = false;
+                  }
+                  onChange(patch);
+                }}
+                className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                <option value="mkv">MKV (Default)</option>
+                <option value="mp4">MP4</option>
+                <option value="mov">MOV</option>
+                <option value="webm">WebM</option>
+                <option value="mp3">MP3 (Audio)</option>
+              </select>
+            </div>
+
+            {/* Mode */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <label className="font-medium text-[var(--text-secondary)]">Mode</label>
+                <span className="text-[10px] text-[var(--text-muted)]">Applies to all files</span>
+              </div>
+              <div className="grid grid-cols-1 gap-1 p-1 rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)]">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onChange({ reencode: false })}
+                  className={`h-7 px-2.5 rounded-lg text-[12px] font-medium text-left ui-transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                    !effectiveReencode
+                      ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)]"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  Lossless copy (fast)
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || Boolean(reencodeUnsupported)}
+                  title={reencodeUnsupported ?? "Re-encode all files to target format"}
+                  onClick={() => onChange({ reencode: true })}
+                  className={`h-7 px-2.5 rounded-lg text-[12px] font-medium text-left ui-transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                    effectiveReencode
+                      ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)]"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  Re-encode
+                </button>
+              </div>
+              {reencodeUnsupported && (
+                <div className="text-[11px] text-[var(--warning)]">{reencodeUnsupported}</div>
+              )}
+            </div>
+          </>
+        )}
 
         {/* Batch Rename Pattern */}
         <div className="space-y-1.5 pt-1 border-t border-[var(--border-hairline)]">
@@ -480,7 +680,7 @@ export const ConvertInspector: React.FC<ConvertInspectorProps> = ({
             <div className="text-[10.5px] text-[var(--text-muted)] truncate">
               Preview:{" "}
               <span className="font-mono text-[var(--text-secondary)]">
-                {applyBatchPattern(pattern, items[0].media.stem, 0)}.{format}
+                {applyBatchPattern(pattern, items[0].media.stem, 0)}.{activeExt}
               </span>
             </div>
           )}
@@ -488,13 +688,15 @@ export const ConvertInspector: React.FC<ConvertInspectorProps> = ({
       </div>
 
       {/* Optional Cover Thumbnail / Opening Image */}
-      <CoverImageCard
-        cover={cover}
-        format={format}
-        busy={busy}
-        onPickImage={onPickCoverImage}
-        onChange={(nextCover: CoverConfig | null) => onChange({ cover: nextCover })}
-      />
+      {!isImage && (
+        <CoverImageCard
+          cover={cover}
+          format={format}
+          busy={busy}
+          onPickImage={onPickCoverImage}
+          onChange={(nextCover: CoverConfig | null) => onChange({ cover: nextCover })}
+        />
+      )}
     </div>
   );
 };

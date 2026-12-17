@@ -346,12 +346,26 @@ export async function tauriStartCompress(params: {
   preset: "high" | "balanced" | "small" | "target";
   targetSizeMb: number;
   maxHeight: number;
+  allowUpscale?: boolean;
   ext: string;
   outputStem: string;
   outputDir: string;
 }): Promise<void> {
   const { invoke } = await import("@tauri-apps/api/core");
   await invoke("start_compress_cmd", params);
+}
+
+export async function tauriStartImageConvert(params: {
+  ffmpegPath: string;
+  ffprobePath: string;
+  encoders: string[];
+  items: Array<{ inputPath: string; outputStem: string; outputDir: string }>;
+  ext: string;
+  quality: "high" | "balanced" | "small";
+  keepMetadata: boolean;
+}): Promise<void> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("start_image_convert_cmd", params);
 }
 
 export async function tauriStartGif(params: {
@@ -480,12 +494,58 @@ export async function pickSingleMediaFileDialog(): Promise<string | null> {
 export async function pickMediaFilesDialog(): Promise<string[]> {
   const { open } = await import("@tauri-apps/plugin-dialog");
   const selected = await open({
-    title: "Choose media files",
+    title: "Choose media or image files",
     multiple: true,
     directory: false,
     filters: [
       {
-        name: "Media files",
+        name: "Media & Image files",
+        extensions: [
+          "mkv",
+          "mp4",
+          "webm",
+          "mov",
+          "avi",
+          "flv",
+          "wmv",
+          "ts",
+          "m4v",
+          "mpg",
+          "mpeg",
+          "3gp",
+          "mp3",
+          "m4a",
+          "png",
+          "jpg",
+          "jpeg",
+          "webp",
+          "bmp",
+          "tif",
+          "tiff",
+          "avif",
+          "heic",
+          "heif",
+          "gif",
+        ],
+      },
+      {
+        name: "Image files",
+        extensions: [
+          "png",
+          "jpg",
+          "jpeg",
+          "webp",
+          "bmp",
+          "tif",
+          "tiff",
+          "avif",
+          "heic",
+          "heif",
+          "gif",
+        ],
+      },
+      {
+        name: "Video & Audio files",
         extensions: [
           "mkv",
           "mp4",

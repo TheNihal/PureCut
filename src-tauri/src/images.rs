@@ -1,0 +1,461 @@
+use crate::ffmpeg::{
+    probe_media, resolve_target_folder, unique_path, validate_windows_stem, ProbedMedia,
+};
+use crate::runner::{
+    emit_log, emit_progress, execute_planned_jobs, ConvertJobInput, JobRunnerState, PlannedJob,
+};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+pub fn build_image_convert_args(
+    info: &ProbedMedia,
+    src_path: &str,
+    ext: &str,
+    quality: &str,
+    keep_metadata: bool,
+    encoders: &HashSet<String>,
+) -> Result<Vec<String>, String> {
+    if !info.streams.iter().any(|s| s.codec_type == "video") {
+        return Err("Selected image has no visual stream.".into());
+    }
+
+    let ext_lower = ext.trim().to_ascii_lowercase();
+    let canonical = match ext_lower.as_str() {
+        "jpg" | "jpeg" => "jpg",
+        "tif" | "tiff" => "tiff",
+        "png" => "png",
+        "webp" => "webp",
+        "bmp" => "bmp",
+        "avif" => "avif",
+        _ => return Err(format!("Unsupported image output format: .{ext_lower}")),
+    };
+
+    let (jpg_q, webp_q, avif_crf) = match quality {
+        "high" => ("2", "92", "20"),
+        "small" => ("10", "65", "36"),
+        _ => ("5", "82", "28"),
+    };
+
+    let mut args = vec!["-i".to_string(), src_path.to_string()];
+
+    match canonical {
+        "jpg" => {
+            // Flatten alpha onto solid white so transparent PNG/WebP never turns black in JPEG.
+            args.extend([
+                "-filter_complex".into(),
+                "color=white:s=16x16[bg];[bg][0:v:0]scale2ref[bg2][fg];[bg2][fg]overlay=shortest=1:format=auto,format=yuvj420p".into(),
+                "-frames:v".into(),
+                "1".into(),
+                "-update".into(),
+                "1".into(),
+                "-c:v".into(),
+                "mjpeg".into(),
+                "-q:v".into(),
+                jpg_q.into(),
+            ]);
+        }
+        "bmp" => {
+            args.extend([
+                "-filter_complex".into(),
+                "color=white:s=16x16[bg];[bg][0:v:0]scale2ref[bg2][fg];[bg2][fg]overlay=shortest=1:format=auto,format=bgr24".into(),
+                "-frames:v".into(),
+                "1".into(),
+                "-update".into(),
+                "1".into(),
+                "-c:v".into(),
+                "bmp".into(),
+            ]);
+        }
+        "png" => {
+            args.extend([
+                "-map".into(),
+                "0:v:0".into(),
+                "-frames:v".into(),
+                "1".into(),
+                "-update".into(),
+                "1".into(),
+                "-c:v".into(),
+                "png".into(),
+                "-compression_level".into(),
+                "6".into(),
+            ]);
+        }
+        "tiff" => {
+            args.extend([
+                "-map".into(),
+                "0:v:0".into(),
+                "-frames:v".into(),
+                "1".into(),
+                "-update".into(),
+                "1".into(),
+                "-c:v".into(),
+                "tiff".into(),
+            ]);
+        }
+        "webp" => {
+            if !encoders.is_empty() && !encoders.contains("libwebp") {
+                return Err("No WebP encoder (libwebp) in this FFmpeg build.".into());
+            }
+            args.extend([
+                "-map".into(),
+                "0:v:0".into(),
+                "-frames:v".into(),
+                "1".into(),
+                "-update".into(),
+                "1".into(),
+                "-c:v".into(),
+                "libwebp".into(),
+                "-quality".into(),
+                webp_q.into(),
+            ]);
+        }
+        "avif" => {
+            let v_enc = if encoders.contains("libaom-av1") {
+                "libaom-av1"
+            } else if encoders.contains("libsvtav1") {
+                "libsvtav1"
+            } else {
+                return Err("No AVIF encoder (libaom-av1 or libsvtav1) in this FFmpeg build.".into());
+            };
+            args.extend([
+                "-map".into(),
+                "0:v:0".into(),
+                "-vf".into(),
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".into(),
+                "-frames:v".into(),
+                "1".into(),
+                "-c:v".into(),
+                v_enc.into(),
+            ]);
+            if v_enc == "libaom-av1" {
+                args.extend(["-still-picture".into(), "1".into()]);
+            }
+            args.extend(["-crf".into(), avif_crf.into()]);
+        }
+        _ => unreachable!(),
+    }
+
+    if keep_metadata {
+        args.extend(["-map_metadata".into(), "0".into()]);
+    } else {
+        args.extend(["-map_metadata".into(), "-1".into()]);
+    }
+
+    Ok(args)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_image_convert_batch(
+    app: tauri::AppHandle,
+    runner: Arc<JobRunnerState>,
+    ffmpeg_path: String,
+    ffprobe_path: String,
+    encoders: Vec<String>,
+    items: Vec<ConvertJobInput>,
+    ext: String,
+    quality: String,
+    keep_metadata: bool,
+) -> Result<(), String> {
+    if runner.running.swap(true, Ordering::SeqCst) {
+        return Err("Another FFmpeg job is already running.".into());
+    }
+    runner.cancelled.store(false, Ordering::SeqCst);
+
+    let enc_set: HashSet<String> = encoders.into_iter().collect();
+    let probe_exe = PathBuf::from(&ffprobe_path);
+    let ffmpeg_exe = PathBuf::from(&ffmpeg_path);
+
+    std::thread::spawn(move || {
+        let mut planned: Vec<PlannedJob> = Vec::new();
+        let mut taken: HashSet<String> = HashSet::new();
+
+        for item in items {
+            if runner.cancelled.load(Ordering::SeqCst) {
+                break;
+            }
+            let src_path = Path::new(&item.input_path);
+            let name = src_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| item.input_path.clone());
+
+            let info = match probe_media(&probe_exe, src_path) {
+                Ok(i) => i,
+                Err(err) => {
+                    emit_log(&app, "warn", format!("Skipped {name}: {err}"));
+                    continue;
+                }
+            };
+
+            if let Err(err) = validate_windows_stem(&item.output_stem) {
+                emit_log(&app, "warn", format!("Skipped {name}: {err}"));
+                continue;
+            }
+
+            let target_folder = match resolve_target_folder(&item.input_path, &item.output_dir) {
+                Ok(f) => f,
+                Err(err) => {
+                    emit_log(&app, "error", format!("Skipped {name}: {err}"));
+                    continue;
+                }
+            };
+
+            let out_path = unique_path(&target_folder, &item.output_stem, &ext, &taken);
+            taken.insert(out_path.to_string_lossy().to_ascii_lowercase());
+
+            match build_image_convert_args(
+                &info,
+                &item.input_path,
+                &ext,
+                &quality,
+                keep_metadata,
+                &enc_set,
+            ) {
+                Ok(args) => {
+                    planned.push(PlannedJob {
+                        label: format!("Converting {name}"),
+                        args,
+                        output_path: out_path,
+                        duration: None,
+                    });
+                }
+                Err(err) => {
+                    emit_log(&app, "error", format!("Skipped {name}: {err}"));
+                }
+            }
+        }
+
+        if planned.is_empty() {
+            runner.running.store(false, Ordering::SeqCst);
+            if runner.cancelled.load(Ordering::SeqCst) {
+                emit_progress(&app, "cancelled", "Cancelled", 0, None, None, None);
+            } else {
+                emit_progress(
+                    &app,
+                    "error",
+                    "Nothing converted",
+                    0,
+                    None,
+                    None,
+                    Some("No images could be converted with these settings. See FFmpeg log.".into()),
+                );
+            }
+            return;
+        }
+
+        execute_planned_jobs(app, runner, ffmpeg_exe, planned);
+    });
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffmpeg::{detect_ffmpeg, probe_media, run_hidden, ProbedStream};
+    use std::fs;
+
+    fn sample_image_info() -> ProbedMedia {
+        ProbedMedia {
+            path: "C:\\Images\\photo.png".into(),
+            file_name: "photo.png".into(),
+            stem: "photo".into(),
+            ext: "png".into(),
+            folder: "C:\\Images".into(),
+            duration: None,
+            start_time: 0.0,
+            size_bytes: 120_000,
+            needs_remux: true,
+            streams: vec![ProbedStream {
+                codec_type: "video".into(),
+                codec_name: "png".into(),
+                profile: None,
+                width: Some(1280),
+                height: Some(720),
+                pix_fmt: Some("rgba".into()),
+                sample_rate: None,
+                channels: None,
+                fps: Some("25/1".into()),
+            }],
+        }
+    }
+
+    #[test]
+    fn builds_jpg_args_with_white_bg_and_metadata_strip() {
+        let enc: HashSet<String> = ["mjpeg", "png", "libwebp"].into_iter().map(str::to_string).collect();
+        let args = build_image_convert_args(
+            &sample_image_info(),
+            "C:\\Images\\photo.png",
+            "jpg",
+            "high",
+            false,
+            &enc,
+        )
+        .unwrap();
+        assert!(args.contains(&"-filter_complex".into()));
+        assert!(args.iter().any(|a| a.contains("color=white")));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "mjpeg"]));
+        assert!(args.windows(2).any(|w| w == ["-q:v", "2"]));
+        assert!(args.windows(2).any(|w| w == ["-map_metadata", "-1"]));
+        assert!(args.windows(2).any(|w| w == ["-update", "1"]));
+    }
+
+    #[test]
+    fn builds_webp_and_avif_args_and_respects_keep_metadata() {
+        let enc: HashSet<String> = ["libwebp", "libaom-av1"].into_iter().map(str::to_string).collect();
+        let webp = build_image_convert_args(
+            &sample_image_info(),
+            "C:\\Images\\photo.png",
+            "webp",
+            "small",
+            true,
+            &enc,
+        )
+        .unwrap();
+        assert!(webp.windows(2).any(|w| w == ["-c:v", "libwebp"]));
+        assert!(webp.windows(2).any(|w| w == ["-quality", "65"]));
+        assert!(webp.windows(2).any(|w| w == ["-map_metadata", "0"]));
+
+        let avif = build_image_convert_args(
+            &sample_image_info(),
+            "C:\\Images\\photo.png",
+            "avif",
+            "balanced",
+            false,
+            &enc,
+        )
+        .unwrap();
+        assert!(avif.windows(2).any(|w| w == ["-c:v", "libaom-av1"]));
+        assert!(avif.windows(2).any(|w| w == ["-still-picture", "1"]));
+        assert!(!avif.contains(&"-update".into()));
+    }
+
+    #[test]
+    fn rejects_unsupported_formats_and_missing_encoders() {
+        let enc: HashSet<String> = ["png"].into_iter().map(str::to_string).collect();
+        assert!(build_image_convert_args(
+            &sample_image_info(),
+            "C:\\Images\\photo.png",
+            "webp",
+            "balanced",
+            false,
+            &enc,
+        )
+        .is_err());
+        assert!(build_image_convert_args(
+            &sample_image_info(),
+            "C:\\Images\\photo.png",
+            "mp4",
+            "balanced",
+            false,
+            &enc,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn real_ffmpeg_converts_transparent_odd_png_to_jpg_png_webp_bmp_tiff() {
+        let Some(ff) = detect_ffmpeg(false) else {
+            return;
+        };
+        let real_ff = PathBuf::from(&ff.ffmpeg_path);
+        let real_fp = PathBuf::from(&ff.ffprobe_path);
+        let enc: HashSet<String> = ff.encoders.into_iter().collect();
+
+        let dir = std::env::temp_dir().join(format!("purecut_img_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_png = dir.join("odd_alpha.png");
+        assert!(run_hidden(
+            &real_ff,
+            &[
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red@0.5:s=133x99,format=rgba",
+                "-frames:v",
+                "1",
+                "-update",
+                "1",
+                src_png.to_str().unwrap(),
+            ],
+        )
+        .unwrap()
+        .status
+        .success());
+
+        let probed = probe_media(&real_fp, &src_png).unwrap();
+
+        for (ext, check_codec) in [
+            ("jpg", "mjpeg"),
+            ("webp", "webp"),
+            ("bmp", "bmp"),
+            ("tiff", "tiff"),
+        ] {
+            if ext == "webp" && !enc.contains("libwebp") {
+                continue;
+            }
+            let out = dir.join(format!("out.{ext}"));
+            let mut args = build_image_convert_args(
+                &probed,
+                &probed.path,
+                ext,
+                "balanced",
+                false,
+                &enc,
+            )
+            .unwrap();
+            args.insert(0, "-y".into());
+            args.push(out.to_string_lossy().into_owned());
+            assert!(
+                run_hidden(
+                    &real_ff,
+                    &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+                .unwrap()
+                .status
+                .success(),
+                "Conversion to {ext} failed"
+            );
+            let out_probe = probe_media(&real_fp, &out).unwrap();
+            assert_eq!(
+                out_probe.streams[0].codec_name, check_codec,
+                "Expected codec {check_codec} for .{ext}"
+            );
+        }
+
+        // Round-trip JPG back to PNG cleanly
+        let src_jpg = dir.join("out.jpg");
+        let probed_jpg = probe_media(&real_fp, &src_jpg).unwrap();
+        let out_png = dir.join("roundtrip.png");
+        let mut png_args = build_image_convert_args(
+            &probed_jpg,
+            &probed_jpg.path,
+            "png",
+            "high",
+            false,
+            &enc,
+        )
+        .unwrap();
+        png_args.insert(0, "-y".into());
+        png_args.push(out_png.to_string_lossy().into_owned());
+        assert!(
+            run_hidden(
+                &real_ff,
+                &png_args.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .status
+            .success(),
+            "JPG -> PNG failed"
+        );
+        let out_png_probe = probe_media(&real_fp, &out_png).unwrap();
+        assert_eq!(out_png_probe.streams[0].codec_name, "png");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

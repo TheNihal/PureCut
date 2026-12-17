@@ -191,9 +191,9 @@ Open **[https://purecut69.pages.dev/](https://purecut69.pages.dev/)** (`web-wasm
 ### 🖥️ Windows 10 / 11 Desktop (Recommended for Max Performance & Huge Files)
 Grab the latest Windows build from **[GitHub Releases](../../releases/latest)**:
 
-* **`PureCut_0.2.0_x64-setup.exe`** — Standard Windows installer
-* **`PureCut_0.2.0_x64_en-US.msi`** — MSI installer
-* **`PureCut_0.2.0_x64_portable.exe`** — Standalone single executable (no installation needed)
+* **`PureCut_0.2.1_x64-setup.exe`** — Standard Windows installer
+* **`PureCut_0.2.1_x64_en-US.msi`** — MSI installer
+* **`PureCut_0.2.1_x64_portable.exe`** — Standalone single executable (no installation needed)
 
 > **Windows SmartScreen Note:** Early unsigned open-source releases may prompt *"Windows protected your PC"*. Click **More info → Run anyway** to launch.
 >

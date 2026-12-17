@@ -41,13 +41,26 @@ interface ToolsViewProps {
 }
 
 function estimateCompressSizeLabel(state: ToolsScreenState): string {
-  const { video, compressPreset, targetSizeMb, maxHeight } = state;
+  const { video, compressPreset, targetSizeMb, maxHeight, allowUpscale } = state;
   if (!video || !video.sizeBytes) return "—";
   if (compressPreset === "target") {
     return `~${targetSizeMb} MB target`;
   }
-  const heightFactor =
-    maxHeight === 720 ? 0.65 : maxHeight === 1080 ? 0.85 : 1.0;
+  const srcH = firstStream(video, "video")?.height ?? 0;
+  let heightFactor = 1.0;
+  if (maxHeight > 0 && srcH > 0) {
+    if (allowUpscale && maxHeight > srcH) {
+      heightFactor = Math.min(2.2, Math.pow(maxHeight / srcH, 1.35));
+    } else if (srcH > maxHeight) {
+      heightFactor = Math.max(0.45, Math.pow(maxHeight / srcH, 1.25));
+    }
+  } else if (maxHeight === 480) {
+    heightFactor = 0.45;
+  } else if (maxHeight === 720) {
+    heightFactor = 0.65;
+  } else if (maxHeight === 1080) {
+    heightFactor = 0.85;
+  }
   const presetRatio =
     compressPreset === "high" ? 0.72 : compressPreset === "small" ? 0.32 : 0.5;
   return `~${fmtSize(Math.round(video.sizeBytes * presetRatio * heightFactor))}`;
@@ -70,6 +83,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
     compressPreset,
     targetSizeMb,
     maxHeight,
+    allowUpscale,
     compressFormat,
     gifStart,
     gifEnd,
@@ -78,6 +92,10 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
     audioAction,
     audioExtractFormat,
   } = state;
+  const videoHeight = video ? (firstStream(video, "video")?.height ?? 0) : 0;
+  const origSizeMb = video && video.sizeBytes > 0 ? video.sizeBytes / (1024 * 1024) : 0;
+  const targetLargerThanInput =
+    compressPreset === "target" && origSizeMb > 0 && targetSizeMb >= origSizeMb;
 
   const [gifStartInput, setGifStartInput] = useState(fmtTime(gifStart));
   const [gifEndInput, setGifEndInput] = useState(fmtTime(gifEnd));
@@ -257,67 +275,99 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           </div>
 
           {compressPreset === "target" && (
-            <div className="rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)] p-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <span className="text-[12px] font-medium text-[var(--text-primary)]">
-                  Target size (MB)
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  max={4000}
-                  disabled={busy}
-                  value={targetSizeMb}
-                  onChange={(e) =>
-                    onChange({
-                      targetSizeMb: Math.max(1, Number(e.target.value) || 1),
-                    })
-                  }
-                  className="w-20 h-7 px-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-strong)] font-mono text-[12px] text-[var(--text-primary)]"
-                />
-              </div>
-              <div className="flex items-center gap-1.5">
-                {[8, 10, 25, 50, 100].map((mb) => (
-                  <button
-                    key={mb}
-                    type="button"
+            <div className="rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)] p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                    Target size (MB)
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={4000}
                     disabled={busy}
-                    onClick={() => onChange({ targetSizeMb: mb })}
-                    className={`h-6 px-2 rounded-md text-[11px] font-medium cursor-pointer ${
-                      targetSizeMb === mb
-                        ? "bg-[var(--accent)] text-white"
-                        : "bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {mb} MB
-                  </button>
-                ))}
+                    value={targetSizeMb}
+                    onChange={(e) =>
+                      onChange({
+                        targetSizeMb: Math.max(1, Number(e.target.value) || 1),
+                      })
+                    }
+                    className="w-20 h-7 px-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-strong)] font-mono text-[12px] text-[var(--text-primary)]"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {[2, 5, 8, 10, 25, 50].map((mb) => (
+                    <button
+                      key={mb}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onChange({ targetSizeMb: mb })}
+                      className={`h-6 px-2 rounded-md text-[11px] font-medium cursor-pointer ${
+                        targetSizeMb === mb
+                          ? "bg-[var(--accent)] text-white"
+                          : "bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {mb} MB
+                    </button>
+                  ))}
+                </div>
               </div>
+              {targetLargerThanInput && (
+                <div className="text-[11px] text-[var(--warning)] leading-snug">
+                  Target ({targetSizeMb} MB) is ≥ original ({origSizeMb.toFixed(1)} MB) — lowering it below {Math.max(1, Math.floor(origSizeMb))} MB will shrink the file instead of growing it.
+                </div>
+              )}
             </div>
           )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
               <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                Resolution cap
+                {allowUpscale ? "Target resolution" : "Resolution cap"}
               </label>
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)]">
-                {([0, 1080, 720] as const).map((h) => (
+              <div className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)]">
+                {(
+                  [
+                    { h: 0, label: "Orig" },
+                    { h: 480, label: "480p" },
+                    { h: 720, label: "720p" },
+                    { h: 1080, label: "1080p" },
+                    { h: 2160, label: "4K" },
+                  ] as const
+                ).map((item) => (
                   <button
-                    key={h}
+                    key={item.h}
                     type="button"
                     disabled={busy}
-                    onClick={() => onChange({ maxHeight: h })}
-                    className={`h-7 rounded-lg text-[11.5px] font-medium cursor-pointer ui-transition ${
-                      maxHeight === h
+                    onClick={() => onChange({ maxHeight: item.h })}
+                    className={`h-7 rounded-lg text-[11px] font-medium cursor-pointer ui-transition ${
+                      maxHeight === item.h
                         ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)]"
                         : "text-[var(--text-secondary)]"
                     }`}
                   >
-                    {h === 0 ? "Original" : `${h}p`}
+                    {item.label}
                   </button>
                 ))}
               </div>
+              {maxHeight > 0 && (
+                <label className="flex items-center gap-2 pt-0.5 text-[11.5px] text-[var(--text-secondary)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    disabled={busy}
+                    checked={allowUpscale}
+                    onChange={(e) => onChange({ allowUpscale: e.target.checked })}
+                    className="w-3.5 h-3.5 accent-[var(--accent)] cursor-pointer"
+                  />
+                  <span>Force resize / upscale smaller videos to {maxHeight === 2160 ? "4K" : `${maxHeight}p`}</span>
+                </label>
+              )}
+              {maxHeight > 0 && videoHeight > 0 && videoHeight <= maxHeight && !allowUpscale && (
+                <div className="text-[11px] text-[var(--text-muted)] leading-snug">
+                  Input is {videoHeight}p — {maxHeight === 2160 ? "4K" : `${maxHeight}p`} cap keeps original height unless Force resize is enabled.
+                </div>
+              )}
             </div>
 
             <div className="space-y-1.5">

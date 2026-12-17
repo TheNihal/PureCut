@@ -29,7 +29,7 @@ export interface AppUpdateState {
 
 export const INITIAL_UPDATE_STATE: AppUpdateState = {
   status: "idle",
-  currentVersion: "0.2.0",
+  currentVersion: "0.2.1",
   availableVersion: null,
   releaseUrl: null,
   releaseNotes: null,
@@ -84,12 +84,12 @@ export function formatLastUpdateCheck(ms: number | undefined): string {
 export type TauriUpdateHandle = import("@tauri-apps/plugin-updater").Update;
 
 async function readCurrentAppVersion(): Promise<string> {
-  if (DIST_CHANNEL !== "github" || !isTauriRuntime()) return "0.2.0";
+  if (DIST_CHANNEL !== "github" || !isTauriRuntime()) return "0.2.1";
   try {
     const { getVersion } = await import("@tauri-apps/api/app");
     return await getVersion();
   } catch {
-    return "0.2.0";
+    return "0.2.1";
   }
 }
 
