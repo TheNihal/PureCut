@@ -1,0 +1,73 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PureCut",
+  "version": "0.2.1",
+  "identifier": "com.d4rk.purecut",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "PureCut by D4rk",
+        "width": 1160,
+        "height": 780,
+        "minWidth": 900,
+        "minHeight": 640,
+        "decorations": false,
+        "transparent": true,
+        "resizable": true,
+        "shadow": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "capabilities": [
+        "default",
+        {
+          "identifier": "updater",
+          "description": "Signed app auto-updater permissions for GitHub desktop builds",
+          "windows": ["main"],
+          "permissions": [
+            "updater:default",
+            "process:allow-restart"
+          ]
+        }
+      ],
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost https://asset.localhost blob: data:; media-src 'self' asset: http://asset.localhost https://asset.localhost blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-src https://supportkori.com https://www.supportkori.com",
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**"]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": false,
+    "publisher": "D4rk",
+    "targets": "all",
+    "icon": [
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEYzMjA2MzZCM0EyNUZFNjQKUldSay9pVTZhMk1nOCtrY085cGpzOE5XLy9mWVhTRXlPTGJRVzdGc0NCT1FuaXpJejJ5bU5vMnIK",
+      "endpoints": [
+        "https://github.com/TheNihal/PureCut/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}
