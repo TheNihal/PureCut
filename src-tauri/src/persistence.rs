@@ -182,6 +182,7 @@ pub enum QueueJobKind {
     Gif,
     CoverTool,
     AudioTool,
+    TransformVideo,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -276,6 +277,22 @@ pub enum QueuedJobPayload {
         output_stem: String,
         output_dir: String,
     },
+    #[serde(rename_all = "camelCase")]
+    TransformVideo {
+        input_path: String,
+        rotation: u32,
+        flip_h: bool,
+        flip_v: bool,
+        crop_x: f64,
+        crop_y: f64,
+        crop_w: f64,
+        crop_h: f64,
+        ext: String,
+        #[serde(default)]
+        hw_accel_mode: String,
+        output_stem: String,
+        output_dir: String,
+    },
 }
 
 impl QueuedJobPayload {
@@ -289,6 +306,7 @@ impl QueuedJobPayload {
             Self::Gif { .. } => QueueJobKind::Gif,
             Self::CoverTool { .. } => QueueJobKind::CoverTool,
             Self::AudioTool { .. } => QueueJobKind::AudioTool,
+            Self::TransformVideo { .. } => QueueJobKind::TransformVideo,
         }
     }
 }

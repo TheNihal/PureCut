@@ -355,6 +355,73 @@ pub fn run_image_convert_batch(
     Ok(())
 }
 
+pub const MAX_IMAGE_EXPORT_BYTES: usize = 200 * 1024 * 1024; // 200 MB hard safety cap
+
+/// Safely writes rendered image bytes to `output_dir` with extension allowlisting,
+/// Windows filename validation, size cap, and atomic non-overwrite collision handling.
+pub fn write_image_bytes_to_dir(
+    output_dir: &str,
+    output_stem: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("Image payload is empty.".to_string());
+    }
+    if bytes.len() > MAX_IMAGE_EXPORT_BYTES {
+        return Err("Image payload exceeds the 200 MB export safety limit.".to_string());
+    }
+    validate_windows_stem(output_stem)?;
+    let ext_lower = ext.trim().to_ascii_lowercase();
+    let canonical = match ext_lower.as_str() {
+        "png" => "png",
+        "jpg" | "jpeg" => "jpg",
+        "webp" => "webp",
+        "bmp" => "bmp",
+        "tif" | "tiff" => "tiff",
+        "avif" => "avif",
+        other => return Err(format!("Unsupported image export format: .{other}")),
+    };
+    let trimmed_dir = output_dir.trim();
+    if trimmed_dir.is_empty() {
+        return Err("No output directory configured.".to_string());
+    }
+    let dir = Path::new(trimmed_dir);
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err("Output directory does not exist or is not an absolute path.".to_string());
+    }
+
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    let mut taken = HashSet::new();
+    for _ in 0..1000 {
+        let candidate = unique_path(dir, output_stem, canonical, &taken);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!("Could not write image file: {err}"));
+                }
+                return Ok(candidate.to_string_lossy().into_owned());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                taken.insert(
+                    candidate
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_ascii_lowercase(),
+                );
+            }
+            Err(err) => {
+                return Err(format!("Could not create image file: {err}"));
+            }
+        }
+    }
+    Err("Could not allocate a unique filename in the output directory.".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,6 +710,37 @@ mod tests {
         );
         assert!(outcome.item_results[1].output_path.is_none());
         assert!(outcome.item_results[1].error.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_image_bytes_validates_inputs_and_never_overwrites() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("purecut_img_export_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_string_lossy();
+
+        // Reject invalid extension, path traversal stem, empty payload, relative dir
+        assert!(write_image_bytes_to_dir(&dir_str, "ok", "exe", b"abc").is_err());
+        assert!(write_image_bytes_to_dir(&dir_str, "../escape", "png", b"abc").is_err());
+        assert!(write_image_bytes_to_dir(&dir_str, "ok", "png", b"").is_err());
+        assert!(write_image_bytes_to_dir("relative/dir", "ok", "png", b"abc").is_err());
+
+        // Unicode/Bangla filename + non-overwrite collision suffix
+        let first = PathBuf::from(
+            write_image_bytes_to_dir(&dir_str, "ছবি_test", "jpeg", b"fake-jpeg-1").unwrap(),
+        );
+        let second = PathBuf::from(
+            write_image_bytes_to_dir(&dir_str, "ছবি_test", "jpg", b"fake-jpeg-2").unwrap(),
+        );
+        assert_ne!(first, second);
+        assert_eq!(first.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert_eq!(fs::read(&first).unwrap(), b"fake-jpeg-1");
+        assert_eq!(fs::read(&second).unwrap(), b"fake-jpeg-2");
 
         let _ = fs::remove_dir_all(&dir);
     }

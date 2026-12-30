@@ -1,6 +1,6 @@
 [package]
 name = "purecut"
-version = "0.2.1"
+version = "0.3.1"
 description = "PureCut by D4rk: fast lossless video trim, convert, and join utility"
 authors = ["D4rk"]
 edition = "2021"
@@ -21,7 +21,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
-tauri-plugin-updater = { version = "2", optional = true }
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy", "zip"], optional = true }
 tauri-plugin-process = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

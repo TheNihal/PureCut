@@ -14,6 +14,7 @@ import {
   TrimSegment,
   VideoFormat,
 } from "./video";
+import type { TransformConfig } from "../utils/transformPlanner";
 
 export interface PersistedCoverConfig {
   imagePath: string;
@@ -58,6 +59,7 @@ export interface PersistedConvertSession {
   format: OutputFormat;
   imageFormat: ImageFormat;
   imageQuality: ImageQualityPreset;
+  imageMaxDimension?: number;
   keepMetadata: boolean;
   reencode: boolean;
   pattern: string;
@@ -86,6 +88,7 @@ export interface PersistedToolsSession {
   audioAction: AudioToolAction;
   audioExtractFormat: AudioExtractFormat;
   cover: PersistedCoverConfig | null;
+  transform?: TransformConfig;
   outputStem: string;
 }
 
@@ -129,7 +132,8 @@ export type QueueJobKind =
   | "compress"
   | "gif"
   | "coverTool"
-  | "audioTool";
+  | "audioTool"
+  | "transformVideo";
 
 export type QueueItemStatus = "completed" | "failed";
 
@@ -224,6 +228,21 @@ export type QueuedJobPayload =
       inputPath: string;
       action: string;
       extractFormat: string;
+      outputStem: string;
+      outputDir: string;
+    }
+  | {
+      kind: "transformVideo";
+      inputPath: string;
+      rotation: number;
+      flipH: boolean;
+      flipV: boolean;
+      cropX: number;
+      cropY: number;
+      cropW: number;
+      cropH: number;
+      ext: string;
+      hwAccelMode?: string;
       outputStem: string;
       outputDir: string;
     };

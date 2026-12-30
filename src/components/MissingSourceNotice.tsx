@@ -3,16 +3,21 @@ import { AlertTriangle, RotateCcw, X } from "lucide-react";
 
 interface MissingSourceNoticeProps {
   missingPath: string | null | undefined;
+  title?: string;
+  actionLabel?: string;
   onRetry?: () => void;
   onClear?: () => void;
   className?: string;
 }
 
 /**
- * Compact inline amber notice shown when a restored session file is missing on disk.
+ * Compact inline amber notice shown when a restored session file is missing on disk
+ * or needs re-selection in the browser.
  */
 export const MissingSourceNotice: React.FC<MissingSourceNoticeProps> = ({
   missingPath,
+  title = "Missing file from last session",
+  actionLabel = "Retry Check",
   onRetry,
   onClear,
   className = "",
@@ -28,7 +33,7 @@ export const MissingSourceNotice: React.FC<MissingSourceNoticeProps> = ({
         <AlertTriangle className="w-4 h-4 text-[var(--warning)] shrink-0" />
         <div className="min-w-0">
           <div className="font-semibold text-[var(--text-primary)] leading-snug">
-            Missing file from last session
+            {title}
           </div>
           <div
             className="text-[11px] font-mono text-[var(--text-secondary)] truncate"
@@ -47,7 +52,7 @@ export const MissingSourceNotice: React.FC<MissingSourceNoticeProps> = ({
             className="h-7 px-2.5 rounded-lg bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] flex items-center gap-1 ui-transition cursor-pointer"
           >
             <RotateCcw className="w-3 h-3" />
-            Retry Check
+            {actionLabel}
           </button>
         )}
         {onClear && (

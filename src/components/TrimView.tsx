@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   AudioLines,
-  Camera,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -53,6 +52,7 @@ import {
 import { CoverImageCard } from "./CoverImageCard";
 import { MissingSourceNotice } from "./MissingSourceNotice";
 import { OutputNameBar } from "./OutputNameBar";
+import { SnapshotPopover } from "./SnapshotPopover";
 import { RecentFilesStrip } from "./RecentFilesStrip";
 
 function parseFpsValue(fps?: string): number {
@@ -85,7 +85,16 @@ interface TrimStageProps {
   onChange: (patch: Partial<TrimScreenState>) => void;
   onBrowseVideo: () => void;
   onClearVideo: () => void;
-  onSaveFrame: (timestamp: number) => void;
+  onSaveFrame: (
+    timestamp: number,
+    options?: { format: "png" | "jpg" | "webp"; quality: "high" | "balanced" | "small" },
+  ) => Promise<void> | void;
+  onCopyFrame?: (timestamp: number) => Promise<boolean>;
+  onSaveBurst?: (options: {
+    format: "png" | "jpg" | "webp";
+    quality: "high" | "balanced" | "small";
+    timestamps: number[];
+  }) => Promise<void> | void;
   onRequestProxyFallback: () => void;
   showLosslessCut: boolean;
   onOpenLosslessCut: () => void;
@@ -119,6 +128,8 @@ export const TrimView: React.FC<TrimStageProps> = ({
   onBrowseVideo,
   onClearVideo,
   onSaveFrame,
+  onCopyFrame,
+  onSaveBurst,
   onRequestProxyFallback,
   showLosslessCut,
   onOpenLosslessCut,
@@ -953,7 +964,7 @@ export const TrimView: React.FC<TrimStageProps> = ({
           </div>
           <span className="h-9 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[13px] font-medium inline-flex items-center gap-2 shadow-xs">
             <Upload className="w-4 h-4" />
-            {isLiveTauri ? "Choose Video…" : "Load Sample Video"}
+            Choose Video…
           </span>
         </button>
         {isLiveTauri && recentFiles && recentFiles.length > 0 && onOpenRecent && (
@@ -1000,16 +1011,17 @@ export const TrimView: React.FC<TrimStageProps> = ({
 
         <div className="flex items-center gap-1.5 shrink-0">
           {videoStream && (
-            <button
-              type="button"
+            <SnapshotPopover
+              currentTime={currentTime}
+              selectionStart={startTime}
+              selectionEnd={endTime}
+              duration={duration}
               disabled={busy}
-              onClick={() => onSaveFrame(currentTime)}
-              className="h-6 px-2 rounded-lg text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-45 border border-[var(--border-hairline)] flex items-center gap-1 ui-transition cursor-pointer disabled:cursor-not-allowed"
-              title="Save current video frame as PNG image"
-            >
-              <Camera className="w-3 h-3" />
-              Save Frame
-            </button>
+              isLiveTauri={isLiveTauri}
+              onSaveFrame={(ts, opts) => onSaveFrame(ts, opts)}
+              onCopyFrame={onCopyFrame}
+              onSaveBurst={onSaveBurst}
+            />
           )}
           <button
             type="button"

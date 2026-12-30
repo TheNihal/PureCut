@@ -8,6 +8,7 @@ use crate::runner::{
     emit_legacy_outcome_progress, emit_log_opt, run_ffmpeg_step, JobRunnerState, PlannedJob,
     SyncJobOutcome,
 };
+use crate::tools::{build_smart_match_clip_args, probe_video_track_timescale};
 use crate::trim::TempWorkspace;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -430,11 +431,180 @@ fn execute_join_prepared_inner(
                     Err(e) => Err(format!("Failed to write concat list: {e}")),
                 }
             } else {
-                // Use filter_complex concat targeting the longest video's resolution/fps.
-                // Avoids concat-demuxer (-c copy) bugs where mixing untouched MP4s with
-                // freshly encoded clips doubles duration or breaks audio playback due to
-                // mismatched timebases (tbn) and codec extradata.
-                join_encode_args(&working_infos, &working_sources, ext, enc_set).map(Some)
+                // Attempt Smart Join first: keep clips already matching the longest
+                // reference clip untouched (-c copy), encode ONLY mismatched clip(s)
+                // to match stream parameters & MP4/MOV track timescale, then concat copy.
+                let mut smart_tried = false;
+                if let Some((ref_idx, ref_info)) = working_infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, info)| info.streams.iter().any(|s| s.codec_type == "video"))
+                    .max_by(|(_, a), (_, b)| {
+                        a.duration
+                            .unwrap_or(0.0)
+                            .partial_cmp(&b.duration.unwrap_or(0.0))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                {
+                    let all_have_video = working_infos
+                        .iter()
+                        .all(|info| info.streams.iter().any(|s| s.codec_type == "video"));
+                    if all_have_video && copy_problems(ref_info, ext).is_empty() {
+                        let matches: Vec<bool> = working_infos
+                            .iter()
+                            .enumerate()
+                            .map(|(i, info)| {
+                                i == ref_idx
+                                    || join_differences(&[ref_info.clone(), info.clone()])
+                                        .is_empty()
+                            })
+                            .collect();
+                        let matched_count = matches.iter().filter(|m| **m).count();
+                        let mismatched_count = matches.len() - matched_count;
+                        if matched_count >= 1 && mismatched_count >= 1 {
+                            smart_tried = true;
+                            let timescale = if ext.eq_ignore_ascii_case("mp4")
+                                || ext.eq_ignore_ascii_case("mov")
+                            {
+                                probe_video_track_timescale(
+                                    probe_exe,
+                                    Path::new(&working_sources[ref_idx]),
+                                )
+                            } else {
+                                None
+                            };
+                            emit_log_opt(
+                                app,
+                                "info",
+                                format!(
+                                    "Smart Join: keeping {matched_count} matching clip(s) lossless and matching {mismatched_count} clip(s)…"
+                                ),
+                            );
+                            let mut smart_sources: Vec<String> =
+                                Vec::with_capacity(working_sources.len());
+                            let mut smart_ok = true;
+                            let match_span = ((join_span * 3) / 5).max(1);
+                            let per_clip_span = (match_span / mismatched_count as i32).max(1);
+                            let mut matched_done = 0i32;
+
+                            for (idx, info) in working_infos.iter().enumerate() {
+                                if runner.cancelled.load(Ordering::SeqCst) {
+                                    smart_ok = false;
+                                    break;
+                                }
+                                if matches[idx] {
+                                    smart_sources.push(working_sources[idx].clone());
+                                    continue;
+                                }
+                                let Some(args) = build_smart_match_clip_args(
+                                    info,
+                                    &working_sources[idx],
+                                    ref_info,
+                                    ext,
+                                    enc_set,
+                                    timescale,
+                                ) else {
+                                    smart_ok = false;
+                                    break;
+                                };
+                                let matched_path = temp_ws.next_path("join_match_", ext);
+                                let m_job = PlannedJob {
+                                    label: format!("Matching clip {}", info.file_name),
+                                    args,
+                                    output_path: matched_path.clone(),
+                                    duration: info.duration,
+                                };
+                                let base = join_base_progress + matched_done * per_clip_span;
+                                if !run_ffmpeg_step(app, runner, ffmpeg_exe, &m_job, base, per_clip_span)
+                                {
+                                    let _ = fs::remove_file(&matched_path);
+                                    smart_ok = false;
+                                    break;
+                                }
+                                smart_sources.push(matched_path.to_string_lossy().into_owned());
+                                temp_files.push(matched_path);
+                                matched_done += 1;
+                            }
+
+                            if smart_ok && !runner.cancelled.load(Ordering::SeqCst) {
+                                let list_path = temp_ws.next_path("join_smart_", "txt");
+                                let body = concat_list_text(&smart_sources);
+                                if fs::write(&list_path, body).is_ok() {
+                                    let args = build_join_concat_args(&list_path, ref_info, ext);
+                                    temp_files.push(list_path);
+                                    let concat_job = PlannedJob {
+                                        label: format!(
+                                            "Joining {} clips (Smart lossless)",
+                                            working_infos.len()
+                                        ),
+                                        args,
+                                        output_path: final_out.clone(),
+                                        duration: dur_opt,
+                                    };
+                                    let c_base = join_base_progress + match_span;
+                                    let c_span = (join_span - match_span).max(1);
+                                    if run_ffmpeg_step(
+                                        app, runner, ffmpeg_exe, &concat_job, c_base, c_span,
+                                    ) {
+                                        let ref_has_audio =
+                                            ref_info.streams.iter().any(|s| s.codec_type == "audio");
+                                        if let Ok(out_info) = probe_media(probe_exe, &final_out) {
+                                            let has_v = out_info
+                                                .streams
+                                                .iter()
+                                                .any(|s| s.codec_type == "video");
+                                            let has_a = !ref_has_audio
+                                                || out_info
+                                                    .streams
+                                                    .iter()
+                                                    .any(|s| s.codec_type == "audio");
+                                            let out_dur = out_info.duration.unwrap_or(0.0);
+                                            let dur_ok = total_dur <= 0.2 || out_dur >= total_dur * 0.9;
+                                            if has_v && has_a && dur_ok {
+                                                join_ok = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !join_ok && !runner.cancelled.load(Ordering::SeqCst) {
+                                let _ = fs::remove_file(&final_out);
+                                emit_log_opt(
+                                    app,
+                                    "warn",
+                                    "Smart Join couldn't concat losslessly — falling back to GPU-accelerated full re-encode…",
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if !join_ok && !runner.cancelled.load(Ordering::SeqCst) {
+                    let _ = smart_tried;
+                    // Fallback: GPU-accelerated filter_complex concat targeting the longest video.
+                    match join_encode_args(&working_infos, &working_sources, ext, enc_set) {
+                        Ok(args) => {
+                            let job = PlannedJob {
+                                label: format!("Re-encoding & joining {} clips", working_infos.len()),
+                                args,
+                                output_path: final_out.clone(),
+                                duration: dur_opt,
+                            };
+                            join_ok = run_ffmpeg_step(
+                                app,
+                                runner,
+                                ffmpeg_exe,
+                                &job,
+                                join_base_progress,
+                                join_span,
+                            );
+                        }
+                        Err(e) => {
+                            runtime_error = Some(e);
+                        }
+                    }
+                }
+                Ok(None)
             };
 
             match built_args {

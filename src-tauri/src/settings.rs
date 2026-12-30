@@ -51,6 +51,10 @@ pub struct PersistedAppSettings {
     pub auto_download_updates: bool,
     #[serde(default)]
     pub last_update_check_ms: u64,
+    #[serde(default = "default_hw_accel_mode")]
+    pub hw_accel_mode: String,
+    #[serde(default = "default_notify_on_queue_complete")]
+    pub notify_on_queue_complete: bool,
 }
 
 fn default_theme() -> String {
@@ -70,6 +74,14 @@ fn default_mp4() -> String {
 }
 
 fn default_auto_check_updates() -> bool {
+    true
+}
+
+fn default_hw_accel_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_notify_on_queue_complete() -> bool {
     true
 }
 
@@ -95,6 +107,8 @@ impl Default for PersistedAppSettings {
             auto_check_updates: default_auto_check_updates(),
             auto_download_updates: false,
             last_update_check_ms: 0,
+            hw_accel_mode: default_hw_accel_mode(),
+            notify_on_queue_complete: default_notify_on_queue_complete(),
         }
     }
 }
@@ -194,6 +208,8 @@ mod tests {
             auto_check_updates: false,
             auto_download_updates: true,
             last_update_check_ms: 1_765_000_000_000,
+            hw_accel_mode: "nvenc".into(),
+            notify_on_queue_complete: false,
         };
         save_settings_to(&file, &s).unwrap();
         let loaded = load_settings_from(&file);
@@ -210,6 +226,8 @@ mod tests {
         assert!(!loaded.auto_check_updates);
         assert!(loaded.auto_download_updates);
         assert_eq!(loaded.last_update_check_ms, 1_765_000_000_000);
+        assert_eq!(loaded.hw_accel_mode, "nvenc");
+        assert!(!loaded.notify_on_queue_complete);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -18,6 +18,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Upload,
   X,
   XCircle,
 } from "lucide-react";
@@ -41,6 +42,7 @@ export interface LogDrawerProps {
   onRemoveJob?: (id: string) => void;
   onClearFinished?: () => void;
   onShowInFolder?: (path: string) => void;
+  onReattachQueueJob?: (id: string, missingPaths: string[]) => void;
   queueActionsDisabled?: boolean;
   activeJobProgress?: number;
   activeJobEta?: string;
@@ -77,6 +79,7 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
   onRemoveJob,
   onClearFinished,
   onShowInFolder,
+  onReattachQueueJob,
   queueActionsDisabled = false,
   activeJobProgress,
   activeJobEta,
@@ -381,6 +384,19 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
                         Missing
                       </span>
                     )}
+                    {job.missingSources.length > 0 && onReattachQueueJob && (
+                      <button
+                        type="button"
+                        disabled={queueActionsDisabled || isJobRunning}
+                        onClick={() => onReattachQueueJob(job.id, job.missingSources)}
+                        title={`Re-attach missing source file(s): ${job.missingSources.join(", ")}`}
+                        aria-label={`Re-attach ${job.title}`}
+                        className="h-5 px-2 rounded bg-[var(--warning-soft)] hover:brightness-110 border border-[var(--warning)]/35 text-[var(--warning)] text-[10px] font-semibold flex items-center gap-1 shrink-0 disabled:opacity-45 cursor-pointer ui-transition"
+                      >
+                        <Upload className="w-2.5 h-2.5" />
+                        Re-attach
+                      </button>
+                    )}
                     {partialFailures > 0 && job.status === "completed" && (
                       <span
                         title="Some items in this batch failed; Retry will re-run only failed items"
@@ -445,11 +461,12 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
                       <button
                         type="button"
                         onClick={() => onShowInFolder(job.outputPath!)}
-                        title="Show output in folder"
-                        aria-label={`Show ${job.title} in folder`}
-                        className="w-6 h-6 rounded flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--accent)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                        title="Reveal output in folder"
+                        aria-label={`Reveal ${job.title}`}
+                        className="h-6 px-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-input)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--accent)] flex items-center gap-1 text-[10.5px] font-medium text-[var(--text-secondary)] cursor-pointer ui-transition whitespace-nowrap shrink-0"
                       >
                         <FolderOpen className="w-3 h-3" />
+                        Reveal
                       </button>
                     )}
 

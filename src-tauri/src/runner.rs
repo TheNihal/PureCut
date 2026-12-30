@@ -1,11 +1,9 @@
 use crate::ffmpeg::{
-    copy_args, copy_problems, encode_args, probe_media, unique_path, validate_windows_stem,
-    CREATE_NO_WINDOW,
+    copy_args, copy_problems, encode_args, get_or_probe_working_hw_encoder, hw_encoder_args,
+    probe_media, unique_path, validate_windows_stem, CREATE_NO_WINDOW,
 };
 use crate::persistence::{QueueItemResult, QueueItemStatus, QueueJobStatus};
-use crate::tools::{
-    build_attach_cover_args, build_prepend_opening_args, CoverInput,
-};
+use crate::tools::{build_attach_cover_args, run_smart_prepend_intro_sync, CoverInput};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -89,6 +87,7 @@ pub struct SyncJobOutcome {
     pub item_results: Vec<QueueItemResult>,
 }
 
+#[derive(Clone)]
 pub(crate) struct PlannedJob {
     pub label: String,
     pub args: Vec<String>,
@@ -96,7 +95,157 @@ pub(crate) struct PlannedJob {
     pub duration: Option<f64>,
 }
 
+/// Replaces any hardware H.264 encoder block (`h264_nvenc`, `h264_qsv`, `h264_amf`)
+/// with `target_encoder` (`h264_nvenc`, `h264_qsv`, `h264_amf`, or `libx264`), preserving
+/// quality/CRF or explicit target bitrate and adjusting `nv12`/`yuv420p`.
+fn rewrite_hw_h264_args(args: &[String], target_encoder: &str) -> Option<(Vec<String>, &'static str)> {
+    let mut found_hw: Option<&'static str> = None;
+    let mut out: Vec<String> = Vec::with_capacity(args.len());
+    let mut i = 0;
+    let mut crf_val = 21u32;
+    let mut has_explicit_bv = false;
+    while i < args.len() {
+        if args[i] == "-c:v" && i + 1 < args.len() {
+            let enc = args[i + 1].as_str();
+            if matches!(enc, "h264_nvenc" | "h264_qsv" | "h264_amf") {
+                found_hw = Some(match enc {
+                    "h264_nvenc" => "h264_nvenc",
+                    "h264_qsv" => "h264_qsv",
+                    _ => "h264_amf",
+                });
+                out.push("-c:v".into());
+                out.push(target_encoder.into());
+                i += 2;
+                continue;
+            }
+        }
+        if found_hw.is_some() && i + 1 < args.len() {
+            match args[i].as_str() {
+                "-preset" | "-rc" | "-quality" | "-qp_p" => {
+                    i += 2;
+                    continue;
+                }
+                "-cq" | "-global_quality" | "-qp_i" => {
+                    crf_val = args[i + 1].parse::<u32>().unwrap_or(21).clamp(14, 38);
+                    i += 2;
+                    continue;
+                }
+                "-b:v" => {
+                    if args[i + 1] == "0" {
+                        i += 2;
+                        continue;
+                    }
+                    has_explicit_bv = true;
+                }
+                "-pix_fmt" if args[i + 1] == "nv12" || args[i + 1] == "yuv420p" => {
+                    let target_pf = if target_encoder == "h264_qsv" {
+                        "nv12"
+                    } else {
+                        "yuv420p"
+                    };
+                    out.push("-pix_fmt".into());
+                    out.push(target_pf.into());
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+
+    let hw_name = found_hw?;
+    if let Some(pos) = out.iter().position(|a| a == target_encoder) {
+        let mut insert = if has_explicit_bv {
+            match target_encoder {
+                "h264_nvenc" => vec!["-preset".into(), "p4".into(), "-rc".into(), "vbr".into()],
+                "h264_qsv" => vec!["-preset".into(), "medium".into()],
+                "h264_amf" => vec!["-quality".into(), "balanced".into()],
+                _ => vec!["-preset".into(), "veryfast".into()],
+            }
+        } else {
+            let mut v = hw_encoder_args(target_encoder, crf_val);
+            // Strip leading `-c:v <enc>` since we already emitted it
+            if v.len() >= 2 && v[0] == "-c:v" {
+                v.drain(0..2);
+            }
+            v
+        };
+        for (offset, val) in insert.drain(..).enumerate() {
+            out.insert(pos + 1 + offset, val);
+        }
+    }
+    Some((out, hw_name))
+}
+
+fn rewrite_hw_h264_to_cpu_args(args: &[String]) -> Option<(Vec<String>, &'static str)> {
+    rewrite_hw_h264_args(args, "libx264")
+}
+
 pub(crate) fn run_ffmpeg_step(
+    app: Option<&tauri::AppHandle>,
+    runner: &JobRunnerState,
+    ffmpeg_exe: &Path,
+    job: &PlannedJob,
+    progress_base: i32,
+    progress_span: i32,
+) -> bool {
+    let mut active_job = job.clone();
+    // In "auto" mode, probe once per session so Intel (QSV) and AMD (AMF) PCs use
+    // their actual working GPU immediately instead of failing NVENC first.
+    if crate::settings::load_settings()
+        .hw_accel_mode
+        .trim()
+        .eq_ignore_ascii_case("auto")
+    {
+        if let Some((_rewritten, orig_hw)) = rewrite_hw_h264_to_cpu_args(&job.args) {
+            let verified = get_or_probe_working_hw_encoder(ffmpeg_exe);
+            let target = verified.unwrap_or("libx264");
+            if target != orig_hw {
+                if let Some((next_args, _)) = rewrite_hw_h264_args(&job.args, target) {
+                    emit_log_opt(
+                        app,
+                        "info",
+                        format!("Selected working encoder: {target}"),
+                    );
+                    active_job.args = next_args;
+                }
+            }
+        }
+    }
+
+    let ok = run_ffmpeg_step_once(app, runner, ffmpeg_exe, &active_job, progress_base, progress_span);
+    if ok || runner.cancelled.load(Ordering::SeqCst) {
+        return ok;
+    }
+    if let Some((cpu_args, hw_name)) = rewrite_hw_h264_to_cpu_args(&active_job.args) {
+        emit_log_opt(
+            app,
+            "warn",
+            format!(
+                "Hardware encoder {hw_name} failed — retrying automatically on CPU (libx264)…"
+            ),
+        );
+        let fallback_job = PlannedJob {
+            label: active_job.label.clone(),
+            args: cpu_args,
+            output_path: active_job.output_path.clone(),
+            duration: active_job.duration,
+        };
+        return run_ffmpeg_step_once(
+            app,
+            runner,
+            ffmpeg_exe,
+            &fallback_job,
+            progress_base,
+            progress_span,
+        );
+    }
+    false
+}
+
+fn run_ffmpeg_step_once(
     app: Option<&tauri::AppHandle>,
     runner: &JobRunnerState,
     ffmpeg_exe: &Path,
@@ -492,6 +641,14 @@ pub(crate) fn run_convert_batch_inner(
 ) -> SyncJobOutcome {
     enum ConvertTask {
         Single(PlannedJob),
+        SmartPrependIntro {
+            info: crate::ffmpeg::ProbedMedia,
+            src_path: String,
+            cover: CoverInput,
+            ext: String,
+            final_out: PathBuf,
+            label: String,
+        },
         EncodeThenAttach {
             encode_job: PlannedJob,
             final_out: PathBuf,
@@ -586,30 +743,18 @@ pub(crate) fn run_convert_batch_inner(
 
         if let Some(cov) = active_cover {
             if cov.mode == "prepend" {
-                // Use filter_complex concat directly so duration and audio stay accurate
-                // without concat-demuxer timebase mismatches.
-                match build_prepend_opening_args(
-                    &info,
-                    &item.input_path,
-                    &cov.image_path,
-                    cov.duration_sec,
-                    ext,
-                    &enc_set,
-                ) {
-                    Ok(args) => {
-                        tasks.push((
-                            item_idx,
-                            item.input_path,
-                            ConvertTask::Single(PlannedJob {
-                                label: format!("Converting + thumbnail: {name}"),
-                                args,
-                                output_path: out_path,
-                                duration: info.duration.map(|d| d + cov.duration_sec),
-                            }),
-                        ));
-                    }
-                    Err(e) => fail_item("error", format!("Skipped {name}: {e}"), e),
-                }
+                tasks.push((
+                    item_idx,
+                    item.input_path.clone(),
+                    ConvertTask::SmartPrependIntro {
+                        info,
+                        src_path: item.input_path,
+                        cover: cov.clone(),
+                        ext: ext.to_string(),
+                        final_out: out_path,
+                        label: format!("Adding thumbnail: {name}"),
+                    },
+                ));
                 continue;
             }
 
@@ -728,6 +873,52 @@ pub(crate) fn run_convert_batch_inner(
                         status: QueueItemStatus::Failed,
                         error: Some("FFmpeg failed. Check the log drawer for details.".into()),
                     });
+                }
+            }
+            ConvertTask::SmartPrependIntro {
+                info,
+                src_path,
+                cover: cov,
+                ext: job_ext,
+                final_out,
+                label,
+            } => {
+                if run_smart_prepend_intro_sync(
+                    app,
+                    runner,
+                    &ffmpeg_exe,
+                    &probe_exe,
+                    &info,
+                    &src_path,
+                    &cov.image_path,
+                    cov.duration_sec,
+                    &job_ext,
+                    &enc_set,
+                    &final_out,
+                    &label,
+                    base,
+                    span,
+                ) {
+                    let out_str = final_out.to_string_lossy().into_owned();
+                    emit_log_opt(app, "success", format!("Saved: {out_str}"));
+                    saved_outputs.push(out_str.clone());
+                    results[item_idx] = Some(QueueItemResult {
+                        input_path,
+                        output_path: Some(out_str),
+                        status: QueueItemStatus::Completed,
+                        error: None,
+                    });
+                } else {
+                    let _ = fs::remove_file(&final_out);
+                    if !runner.cancelled.load(Ordering::SeqCst) {
+                        exec_failed += 1;
+                        results[item_idx] = Some(QueueItemResult {
+                            input_path,
+                            output_path: None,
+                            status: QueueItemStatus::Failed,
+                            error: Some("FFmpeg failed. Check the log drawer for details.".into()),
+                        });
+                    }
                 }
             }
             ConvertTask::EncodeThenAttach {
@@ -951,5 +1142,49 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrite_hw_h264_to_cpu_args_handles_nvenc_qsv_amf_and_target_bitrate() {
+        let nvenc: Vec<String> = [
+            "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0",
+            "-pix_fmt", "yuv420p",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let (cpu_nv, name_nv) = rewrite_hw_h264_to_cpu_args(&nvenc).unwrap();
+        assert_eq!(name_nv, "h264_nvenc");
+        assert!(cpu_nv.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(cpu_nv.windows(2).any(|w| w == ["-crf", "23"]));
+        assert!(!cpu_nv.iter().any(|a| a == "h264_nvenc" || a == "-cq"));
+
+        let qsv_target: Vec<String> = [
+            "-c:v", "h264_qsv", "-preset", "medium", "-b:v", "2400k", "-pix_fmt", "nv12",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let (cpu_qsv, name_qsv) = rewrite_hw_h264_to_cpu_args(&qsv_target).unwrap();
+        assert_eq!(name_qsv, "h264_qsv");
+        assert!(cpu_qsv.windows(2).any(|w| w == ["-b:v", "2400k"]));
+        assert!(cpu_qsv.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(!cpu_qsv.iter().any(|a| a == "-crf"));
+
+        let amf: Vec<String> = [
+            "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let (cpu_amf, name_amf) = rewrite_hw_h264_to_cpu_args(&amf).unwrap();
+        assert_eq!(name_amf, "h264_amf");
+        assert!(cpu_amf.windows(2).any(|w| w == ["-crf", "20"]));
+
+        let already_cpu: Vec<String> = ["-c:v", "libx264", "-crf", "18"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(rewrite_hw_h264_to_cpu_args(&already_cpu).is_none());
     }
 }

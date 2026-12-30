@@ -1,4 +1,13 @@
-export type NavTab = "trim" | "convert" | "join" | "tools" | "metadata";
+import type { HwAccelMode } from "../utils/hwAccel";
+import type { TransformConfig } from "../utils/transformPlanner";
+
+export type NavTab =
+  | "trim"
+  | "convert"
+  | "join"
+  | "tools"
+  | "image-utility"
+  | "metadata";
 
 export type ThemeMode = "dark" | "light" | "system";
 
@@ -156,6 +165,8 @@ export interface AppSettings {
   autoCheckUpdates?: boolean;
   autoDownloadUpdates?: boolean;
   lastUpdateCheckMs?: number;
+  hwAccelMode?: HwAccelMode;
+  notifyOnQueueComplete?: boolean;
 }
 
 export interface TrimScreenState {
@@ -191,13 +202,14 @@ export interface ConvertScreenState {
   format: OutputFormat;
   imageFormat: ImageFormat;
   imageQuality: ImageQualityPreset;
+  imageMaxDimension?: number;
   keepMetadata: boolean;
   reencode: boolean;
   pattern: string;
   cover: CoverConfig | null;
 }
 
-export type ToolSubMode = "compress" | "gif" | "audio" | "cover";
+export type ToolSubMode = "compress" | "gif" | "audio" | "cover" | "transform";
 
 export type MetadataCleanMode = "light" | "deep";
 
@@ -272,6 +284,7 @@ export interface ToolsScreenState {
   audioAction: AudioToolAction;
   audioExtractFormat: AudioExtractFormat;
   cover: CoverConfig | null;
+  transform?: TransformConfig;
   outputStem: string;
 }
 

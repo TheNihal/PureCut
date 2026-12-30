@@ -14,7 +14,7 @@ use crate::runner::{
 use crate::settings::load_settings;
 use crate::tools::{
     run_audio_tool_export_sync, run_compress_export_sync, run_cover_tool_export_sync,
-    run_gif_export_sync,
+    run_gif_export_sync, run_transform_tool_export_sync, TransformParams,
 };
 use crate::trim::{run_portable_trim_segments_sync, TempWorkspace};
 use serde::{Deserialize, Serialize};
@@ -1129,6 +1129,47 @@ fn execute_queued_payload(
             output_stem,
             output_dir,
         ),
+        QueuedJobPayload::TransformVideo {
+            input_path,
+            rotation,
+            flip_h,
+            flip_v,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            ext,
+            hw_accel_mode,
+            output_stem,
+            output_dir,
+        } => {
+            let mode = if hw_accel_mode.is_empty() {
+                load_settings().hw_accel_mode
+            } else {
+                hw_accel_mode.clone()
+            };
+            run_transform_tool_export_sync(
+                app,
+                runner,
+                &tools.ffmpeg_path,
+                &tools.ffprobe_path,
+                &tools.encoders,
+                input_path,
+                TransformParams {
+                    rotation: *rotation,
+                    flip_h: *flip_h,
+                    flip_v: *flip_v,
+                    crop_x: *crop_x,
+                    crop_y: *crop_y,
+                    crop_w: *crop_w,
+                    crop_h: *crop_h,
+                },
+                ext,
+                &mode,
+                output_stem,
+                output_dir,
+            )
+        }
     }
 }
 

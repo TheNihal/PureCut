@@ -8,7 +8,9 @@ use crate::runner::{
     emit_legacy_outcome_progress, emit_log_opt, execute_planned_jobs_inner, finalize_batch_outcome,
     run_ffmpeg_step, run_single_job, JobRunnerState, PlannedJob, SyncJobOutcome,
 };
-use crate::tools::{build_attach_cover_args, build_prepend_opening_args, CoverInput};
+use crate::tools::{
+    build_attach_cover_args, run_smart_prepend_intro_sync, CoverInput,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -1013,24 +1015,27 @@ fn execute_trim_segments_inner(
                 if ok1 && !runner.cancelled.load(Ordering::SeqCst) {
                     let base_info =
                         probe_media(ffprobe_exe, &temp_base).unwrap_or_else(|_| working.clone());
-                    let cov_res = if cov.mode == "prepend" {
-                        build_prepend_opening_args(
+                    let base_src = temp_base.to_string_lossy().into_owned();
+                    if cov.mode == "prepend" {
+                        ok2 = run_smart_prepend_intro_sync(
+                            app,
+                            runner,
+                            ffmpeg_exe,
+                            ffprobe_exe,
                             &base_info,
-                            &temp_base.to_string_lossy(),
+                            &base_src,
                             &cov.image_path,
                             cov.duration_sec,
                             ext,
                             enc_set,
-                        )
-                    } else {
-                        build_attach_cover_args(
-                            &base_info,
-                            &temp_base.to_string_lossy(),
-                            &cov.image_path,
-                            ext,
-                        )
-                    };
-                    if let Ok(c_args) = cov_res {
+                            &final_part,
+                            &format!("Applying thumbnail to part {}/{total}", idx + 1),
+                            base_pct + s1_span,
+                            s2_span,
+                        );
+                    } else if let Ok(c_args) =
+                        build_attach_cover_args(&base_info, &base_src, &cov.image_path, ext)
+                    {
                         let j2 = PlannedJob {
                             label: format!("Applying cover to part {}/{total}", idx + 1),
                             args: c_args,
@@ -1189,30 +1194,22 @@ fn execute_trim_segments_inner(
                 probe_media(ffprobe_exe, &base_target).unwrap_or_else(|_| working.clone());
             let base_src = base_target.to_string_lossy().into_owned();
             if cov.mode == "prepend" {
-                // Use filter_complex concat (build_prepend_opening_args) directly so
-                // duration and audio stay 100% accurate without concat-demuxer timebase bugs.
-                match build_prepend_opening_args(
+                final_ok = run_smart_prepend_intro_sync(
+                    app,
+                    runner,
+                    ffmpeg_exe,
+                    ffprobe_exe,
                     &base_info,
                     &base_src,
                     &cov.image_path,
                     cov.duration_sec,
                     ext,
                     enc_set,
-                ) {
-                    Ok(args) => {
-                        let c_job = PlannedJob {
-                            label: "Adding thumbnail".into(),
-                            args,
-                            output_path: final_out.clone(),
-                            duration: Some((total_dur + cov.duration_sec).max(0.01)),
-                        };
-                        final_ok = run_ffmpeg_step(app, runner, ffmpeg_exe, &c_job, 80, 20);
-                    }
-                    Err(e) => {
-                        emit_log_opt(app, "error", e);
-                        final_ok = false;
-                    }
-                }
+                    &final_out,
+                    "Adding thumbnail",
+                    80,
+                    20,
+                );
             } else {
                 match build_attach_cover_args(&base_info, &base_src, &cov.image_path, ext) {
                     Ok(args) => {

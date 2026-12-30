@@ -184,6 +184,7 @@ export function buildSessionSnapshot(
       format: convertState.format,
       imageFormat: convertState.imageFormat,
       imageQuality: convertState.imageQuality,
+      imageMaxDimension: convertState.imageMaxDimension ?? 0,
       keepMetadata: convertState.keepMetadata,
       reencode: convertState.reencode,
       pattern: convertState.pattern,
@@ -213,6 +214,7 @@ export function buildSessionSnapshot(
       audioAction: toolsState.audioAction,
       audioExtractFormat: toolsState.audioExtractFormat,
       cover: toPersistedCoverConfig(toolsState.cover),
+      transform: toolsState.transform,
       outputStem: toolsState.outputStem,
     },
     metadata: {
@@ -359,6 +361,21 @@ export type QueueJobBuildSpec =
       inputPath: string;
       action: AudioToolAction;
       extractFormat: AudioExtractFormat;
+      outputStem: string;
+      outputDir: string;
+    }
+  | {
+      kind: "transformVideo";
+      inputPath: string;
+      rotation: number;
+      flipH: boolean;
+      flipV: boolean;
+      cropX: number;
+      cropY: number;
+      cropW: number;
+      cropH: number;
+      ext: "mp4" | "mkv";
+      hwAccelMode?: string;
       outputStem: string;
       outputDir: string;
     };
@@ -540,6 +557,42 @@ export function buildNewQueueJobInput(spec: QueueJobBuildSpec): NewQueueJobInput
           inputPath: spec.inputPath,
           action: spec.action,
           extractFormat: spec.extractFormat,
+          outputStem: spec.outputStem,
+          outputDir: spec.outputDir,
+        },
+      };
+    }
+
+    case "transformVideo": {
+      const { fileName } = parsePathParts(spec.inputPath);
+      const parts: string[] = [];
+      if (spec.rotation) parts.push(`${spec.rotation}°`);
+      if (spec.flipH) parts.push("Flip H");
+      if (spec.flipV) parts.push("Flip V");
+      if (
+        spec.cropX > 0.004 ||
+        spec.cropY > 0.004 ||
+        spec.cropW < 0.996 ||
+        spec.cropH < 0.996
+      ) {
+        parts.push("Crop");
+      }
+      return {
+        title: `Transform ${fileName}`,
+        subtitle: `${parts.length > 0 ? parts.join(" · ") : "Normalize"} → ${spec.ext.toUpperCase()}`,
+        sourcePaths: dedupeNonEmptyPaths([spec.inputPath]),
+        payload: {
+          kind: "transformVideo",
+          inputPath: spec.inputPath,
+          rotation: spec.rotation,
+          flipH: spec.flipH,
+          flipV: spec.flipV,
+          cropX: spec.cropX,
+          cropY: spec.cropY,
+          cropW: spec.cropW,
+          cropH: spec.cropH,
+          ext: spec.ext,
+          hwAccelMode: spec.hwAccelMode,
           outputStem: spec.outputStem,
           outputDir: spec.outputDir,
         },

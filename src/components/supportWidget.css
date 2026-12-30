@@ -1,0 +1,44 @@
+@keyframes support-cracker-burst {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) translate(0px, 0px) rotate(var(--cr-rot, 0deg)) scale(0.3);
+  }
+  8% {
+    opacity: 1;
+    transform: translate(-50%, -50%) translate(calc(var(--cr-dx) * 0.28), calc(var(--cr-dy) * 0.28)) rotate(var(--cr-rot, 0deg)) scale(1.1);
+  }
+  30% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) translate(calc(var(--cr-dx) * 0.85), calc(var(--cr-dy) * 0.85)) rotate(calc(var(--cr-rot, 0deg) + 35deg)) scale(0.95);
+  }
+  44% {
+    opacity: 0;
+    transform: translate(-50%, -50%) translate(var(--cr-dx), var(--cr-dy)) rotate(calc(var(--cr-rot, 0deg) + 70deg)) scale(0.35);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) translate(var(--cr-dx), var(--cr-dy)) rotate(calc(var(--cr-rot, 0deg) + 70deg)) scale(0.35);
+  }
+}
+
+.support-cracker-particle {
+  position: absolute;
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, opacity;
+  animation: support-cracker-burst 2.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.support-cracker-host:hover .support-cracker-particle {
+  animation-duration: 1.5s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .support-cracker-particle {
+    display: none !important;
+  }
+}
+
+.reduced-motion .support-cracker-particle {
+  display: none !important;
+}

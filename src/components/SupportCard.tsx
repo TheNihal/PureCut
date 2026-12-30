@@ -6,7 +6,7 @@ import {
   isNonEmptyUrl,
   SUPPORT_LINKS,
 } from "../config/support";
-import { openExternalUrl, StoreLicenseStatus } from "../utils/tauriBridge";
+import { isTauriRuntime, openExternalUrl, StoreLicenseStatus } from "../utils/tauriBridge";
 
 interface SupportCardProps {
   storeLicense?: StoreLicenseStatus | null;
@@ -116,6 +116,40 @@ export const SupportCard: React.FC<SupportCardProps> = ({
           </span>
         )}
       </div>
+      {!isTauriRuntime() &&
+        (isNonEmptyUrl(SUPPORT_LINKS.msStoreWeb) ||
+          isNonEmptyUrl(SUPPORT_LINKS.githubRepo)) && (
+        <div className="pt-2.5 mt-1 border-t border-[var(--border-hairline)] space-y-1.5 text-[11.5px]">
+          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Desktop Edition (Large Multi-GB Files + Native ExifTool)
+          </div>
+          {isNonEmptyUrl(SUPPORT_LINKS.msStoreWeb) && (
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(SUPPORT_LINKS.msStoreWeb)}
+              className="w-full flex items-center justify-between gap-2 text-left text-[var(--text-secondary)] hover:text-[var(--text-primary)] ui-transition cursor-pointer"
+            >
+              <span>
+                Microsoft Store{" "}
+                <span className="text-[var(--text-muted)]">
+                  (7-day free trial · $3.99, signed, zero SmartScreen)
+                </span>
+              </span>
+              <ExternalLink className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
+            </button>
+          )}
+          {isNonEmptyUrl(SUPPORT_LINKS.githubRepo) && (
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(SUPPORT_LINKS.githubRepo)}
+              className="w-full flex items-center justify-between gap-2 text-left text-[var(--text-secondary)] hover:text-[var(--text-primary)] ui-transition cursor-pointer"
+            >
+              <span>GitHub Free Open-Source</span>
+              <ExternalLink className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 };

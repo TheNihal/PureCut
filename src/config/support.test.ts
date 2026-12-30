@@ -31,10 +31,11 @@ describe("distribution channel & support config", () => {
     } else {
       expect(SUPPORT_WIDGET_CONFIG.enabled).toBe(true);
       expect(SUPPORT_LINKS.tipUrl).toBe("https://www.supportkori.com/d4rk");
-      expect(SUPPORT_LINKS.supportKoriWidgetUrl).toBe(
-        "https://supportkori.com/widget/d4rk",
-      );
+      expect(SUPPORT_LINKS.supportKoriWidgetUrl).toBe("");
       expect(isNonEmptyUrl(SUPPORT_LINKS.githubSponsors)).toBe(true);
+      expect(SUPPORT_LINKS.msStoreWeb).toBe(
+        "https://apps.microsoft.com/store/detail/9NTMS5G47HLQ?cid=DevShareMCLPCS",
+      );
       expect(SUPPORT_LINKS.msStoreReview).toBe("");
       expect(SUPPORT_LINKS.msStoreProduct).toBe("");
     }

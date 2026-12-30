@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
+  Bell,
   CheckCircle2,
+  Cpu,
   DownloadCloud,
   FolderOpen,
   Keyboard,
@@ -20,6 +22,12 @@ import {
 import { DIST_CHANNEL } from "../config/support";
 import { APP_VERSION } from "../config/version";
 import { AppSettings, ThemeMode } from "../types/video";
+import {
+  detectHwEncoders,
+  HW_ACCEL_OPTIONS,
+  HwAccelMode,
+  resolveH264Encoder,
+} from "../utils/hwAccel";
 import { getEncoderCapabilities } from "../utils/media";
 import { AppUpdateState, formatLastUpdateCheck } from "../utils/updater";
 import {
@@ -165,6 +173,9 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   if (!open) return null;
 
   const caps = getEncoderCapabilities(settings.encoders);
+  const hwAvail = detectHwEncoders(settings.encoders);
+  const hwMode: HwAccelMode = settings.hwAccelMode ?? "auto";
+  const resolvedHw = resolveH264Encoder(settings.encoders, hwMode);
 
   const themes: Array<{
     value: ThemeMode;
@@ -326,6 +337,55 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
               </div>
             </div>
 
+            {/* Hardware Acceleration Mode */}
+            <div className="space-y-1.5 pt-2 border-t border-[var(--border-hairline)]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)] inline-flex items-center gap-1.5">
+                  <Cpu className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  Hardware Encoding Acceleration
+                </span>
+                <span className="text-[11px] font-mono text-[var(--text-muted)] truncate">
+                  {inTauri
+                    ? `${resolvedHw.encoder}${resolvedHw.isHardware ? " (GPU)" : " (CPU)"}`
+                    : "Desktop GPU preference"}
+                </span>
+              </div>
+              <div className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)]">
+                {HW_ACCEL_OPTIONS.map((opt) => {
+                  const unavailable =
+                    inTauri &&
+                    (opt.id === "nvenc" || opt.id === "qsv" || opt.id === "amf") &&
+                    !hwAvail[opt.id].h264;
+                  const active = hwMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={unavailable}
+                      title={
+                        unavailable
+                          ? `${opt.label} not found in active FFmpeg build`
+                          : opt.label
+                      }
+                      onClick={() => onUpdateSettings({ hwAccelMode: opt.id })}
+                      className={`h-7 rounded-lg text-[11px] font-medium ui-transition cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed whitespace-nowrap shrink-0 ${
+                        active
+                          ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)]"
+                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {opt.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)] leading-snug">
+                {inTauri
+                  ? "Auto prioritizes NVENC → QSV → AMF and retries safely on software libx264 if a GPU encoder fails."
+                  : "In browser mode exports run locally on CPU WebAssembly. This preference applies on PureCut Desktop."}
+              </p>
+            </div>
+
             {/* Browser-preview Mockup Helpers */}
             {!isTauriRuntime() && (
               <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
@@ -473,12 +533,26 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
             <label className="flex items-center justify-between pt-1 cursor-pointer">
               <span className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
                 <Sparkles className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-                Reduce motion (also respects Windows Reduce Motion)
+                Reduce motion (also respects OS setting)
               </span>
               <input
                 type="checkbox"
                 checked={settings.reduceMotion}
                 onChange={(e) => onUpdateSettings({ reduceMotion: e.target.checked })}
+                className="w-4 h-4 accent-[var(--accent)] rounded cursor-pointer"
+              />
+            </label>
+            <label className="flex items-center justify-between pt-1 cursor-pointer">
+              <span className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                <Bell className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                Notify when queue finishes
+              </span>
+              <input
+                type="checkbox"
+                checked={settings.notifyOnQueueComplete !== false}
+                onChange={(e) =>
+                  onUpdateSettings({ notifyOnQueueComplete: e.target.checked })
+                }
                 className="w-4 h-4 accent-[var(--accent)] rounded cursor-pointer"
               />
             </label>

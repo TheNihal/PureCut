@@ -12,7 +12,7 @@
   <Identity
     Name="D4rkki113r.551085D87CED1"
     Publisher="CN=67FFF136-DCF4-4A1E-B25C-A9F948B17934"
-    Version="0.2.1.0"
+    Version="0.3.1.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
@@ -39,7 +39,7 @@
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="PureCut"
-        Description="Fast, lossless video trim, convert, join, and metadata privacy utility."
+        Description="Fast offline video &amp; image utility: lossless trim, convert, join, rotate/crop, compress, GIF, image crop/resize, polygon cutout, passport/print sheets, and metadata remover."
         BackgroundColor="#1d1e22"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">

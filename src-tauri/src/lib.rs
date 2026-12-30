@@ -20,12 +20,12 @@ use tauri::window::{Effect, EffectsBuilder};
 use tauri::{Emitter, Manager, RunEvent, State, Theme};
 
 use ffmpeg::{
-    detect_ffmpeg, detect_losslesscut, install_ffmpeg_from_url, probe_media, save_ffmpeg_path,
-    unique_path, validate_candidate, validate_windows_stem, FfmpegInfo, ProbedMedia,
-    GYAN_ESSENTIALS_SHA256_URL, GYAN_ESSENTIALS_ZIP_URL,
+    detect_ffmpeg, detect_losslesscut, extract_preview_frame_data_url, install_ffmpeg_from_url,
+    probe_media, save_ffmpeg_path, unique_path, validate_candidate, validate_windows_stem,
+    FfmpegInfo, ProbedMedia, GYAN_ESSENTIALS_SHA256_URL, GYAN_ESSENTIALS_ZIP_URL,
 };
 use join::{extract_join_thumbnails, run_join_export, JoinThumbRequest};
-use images::run_image_convert_batch;
+use images::{run_image_convert_batch, write_image_bytes_to_dir};
 use metadata::{
     clean_batch, detect_exiftool, expand_paths, inspect_files, install_exiftool,
     locate_exiftool, CleanOptions, MetadataCleanItem, MetadataController, MetadataFile,
@@ -37,7 +37,7 @@ use runner::{run_convert_batch, ConvertJobInput, JobRunnerState};
 use settings::{load_settings, save_settings, PersistedAppSettings};
 use tools::{
     run_audio_tool_export, run_compress_export, run_cover_tool_export, run_gif_export,
-    save_frame_png, CoverInput,
+    save_frame_image, CoverInput,
 };
 use trim::{
     build_lowres_proxy, run_trim_export, run_trim_segments_export, start_prepare_trim,
@@ -363,26 +363,22 @@ fn rename_output_cmd(old_path: String, new_stem: String) -> Result<String, Strin
 
 #[tauri::command]
 fn show_in_folder_cmd(path: String) -> Result<(), String> {
-    let target = Path::new(&path);
-    #[cfg(target_os = "windows")]
-    {
-        if target.is_file() {
-            Command::new("explorer")
-                .arg(format!("/select,{path}"))
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        } else if let Some(parent) = target.parent() {
-            Command::new("explorer")
-                .arg(parent)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("No file or folder path provided.".into());
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = target;
+    let target = Path::new(trimmed);
+    if target.is_file() {
+        // Native Shell API (SHOpenFolderAndSelectItems) — avoids explorer.exe
+        // quoting bugs with spaces/commas that fall back to the default folder.
+        tauri_plugin_opener::reveal_item_in_dir(target).map_err(|e| e.to_string())
+    } else if target.is_dir() {
+        tauri_plugin_opener::open_path(target, None::<&str>).map_err(|e| e.to_string())
+    } else if let Some(parent) = target.parent().filter(|p| p.is_dir()) {
+        tauri_plugin_opener::open_path(parent, None::<&str>).map_err(|e| e.to_string())
+    } else {
+        Err(format!("Folder not found: {trimmed}"))
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -492,6 +488,7 @@ fn start_trim_segments_cmd(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn save_frame_cmd(
     app: tauri::AppHandle,
     ffmpeg_path: String,
@@ -499,19 +496,77 @@ async fn save_frame_cmd(
     timestamp: f64,
     output_stem: String,
     output_dir: String,
+    format: Option<String>,
+    quality: Option<String>,
 ) -> Result<String, String> {
+    let fmt = format.unwrap_or_else(|| "png".to_string());
+    let q = quality.unwrap_or_else(|| "high".to_string());
     tauri::async_runtime::spawn_blocking(move || {
-        save_frame_png(
+        save_frame_image(
             &app,
             &ffmpeg_path,
             &input_path,
             timestamp,
+            &fmt,
+            &q,
             &output_stem,
             &output_dir,
         )
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_image_bytes_cmd(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(raw) => raw.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("Expected raw binary image payload.".to_string());
+        }
+    };
+    let read_header = |name: &str| -> Result<String, String> {
+        let raw = request
+            .headers()
+            .get(name)
+            .ok_or_else(|| format!("Missing required header: {name}"))?
+            .to_str()
+            .map_err(|_| format!("Invalid header encoding: {name}"))?;
+        percent_decode_header(raw)
+    };
+    let output_dir = read_header("x-purecut-output-dir")?;
+    let output_stem = read_header("x-purecut-output-stem")?;
+    let ext = read_header("x-purecut-ext")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        write_image_bytes_to_dir(&output_dir, &output_stem, &ext, &bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn percent_decode_header(input: &str) -> Result<String, String> {
+    let src = input.as_bytes();
+    let mut out = Vec::with_capacity(src.len());
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'%' {
+            if i + 2 >= src.len() {
+                return Err("Invalid percent-encoding in header.".to_string());
+            }
+            let hi = (src[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "Invalid percent-encoding hex digit.".to_string())?;
+            let lo = (src[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "Invalid percent-encoding hex digit.".to_string())?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(src[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "Header is not valid UTF-8.".to_string())
 }
 
 #[tauri::command]
@@ -656,6 +711,71 @@ async fn extract_join_thumbnails_cmd(
     tauri::async_runtime::spawn_blocking(move || extract_join_thumbnails(&ffmpeg_path, items))
         .await
         .unwrap_or_default()
+}
+
+fn verify_preview_ffmpeg_exe(ffmpeg_path: &str) -> Result<PathBuf, String> {
+    let exe = Path::new(ffmpeg_path);
+    if !exe.is_absolute() || !exe.is_file() {
+        return Err("FFmpeg executable not found.".to_string());
+    }
+    let expected = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let matches_name = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case(expected))
+        .unwrap_or(false);
+    if !matches_name {
+        return Err("Invalid FFmpeg executable path.".to_string());
+    }
+
+    let canon = std::fs::canonicalize(exe).map_err(|_| "FFmpeg executable not found.".to_string())?;
+
+    // Fast path: matches saved configured FFmpeg path (zero subprocess overhead)
+    if let Some(saved) = load_settings().ffmpeg_path {
+        if let Ok(saved_canon) = std::fs::canonicalize(saved) {
+            if saved_canon == canon {
+                return Ok(canon);
+            }
+        }
+    }
+
+    // Fast path: matches previously validated preview FFmpeg path
+    static VERIFIED_FFMPEG: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+        std::sync::OnceLock::new();
+    let cache = VERIFIED_FFMPEG.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if guard.as_ref() == Some(&canon) {
+            return Ok(canon);
+        }
+    }
+
+    // One-time full validation (ensures ffprobe sibling + valid ffmpeg binary)
+    let info = validate_candidate(&canon, "preview")
+        .ok_or_else(|| "Selected FFmpeg binary failed validation.".to_string())?;
+    let verified = std::fs::canonicalize(&info.ffmpeg_path).unwrap_or(canon);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(verified.clone());
+    }
+    Ok(verified)
+}
+
+#[tauri::command]
+async fn extract_preview_frame_cmd(
+    ffmpeg_path: String,
+    media_path: String,
+    timestamp: f64,
+    max_width: Option<u32>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let exe = verify_preview_ffmpeg_exe(&ffmpeg_path)?;
+        extract_preview_frame_data_url(&exe, &media_path, timestamp, max_width.unwrap_or(960))
+    })
+    .await
+    .map_err(|e| format!("Preview task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1097,11 +1217,13 @@ pub fn run() {
             start_trim_cmd,
             start_trim_segments_cmd,
             save_frame_cmd,
+            save_image_bytes_cmd,
             start_compress_cmd,
             start_gif_cmd,
             start_audio_tool_cmd,
             start_cover_tool_cmd,
             extract_join_thumbnails_cmd,
+            extract_preview_frame_cmd,
             start_join_cmd,
             open_losslesscut_cmd,
             metadata_setup_cmd,

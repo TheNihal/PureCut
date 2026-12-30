@@ -7,6 +7,7 @@ import {
   Eraser,
   FolderCog,
   Heart,
+  Images,
   Scissors,
   Settings,
   Wrench,
@@ -26,6 +27,7 @@ interface SidebarProps {
   joinCount: number;
   hasTrimVideo: boolean;
   hasToolsVideo: boolean;
+  imageUtilityCount?: number;
   collapsed: boolean;
   setupActive: boolean;
 }
@@ -40,6 +42,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   joinCount,
   hasTrimVideo,
   hasToolsVideo,
+  imageUtilityCount = 0,
   collapsed,
   setupActive,
 }) => {
@@ -73,10 +76,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: "tools",
-      label: "Tools",
-      subtitle: "Compress · GIF · Audio",
+      label: "Video Utility",
+      subtitle: "Compress, Crop & GIF",
       icon: Wrench,
       badge: hasToolsVideo ? "1" : undefined,
+    },
+    {
+      id: "image-utility",
+      label: "Image Utility",
+      subtitle: "Crop, ID & Sheet",
+      icon: Images,
+      badge: imageUtilityCount > 0 ? String(imageUtilityCount) : undefined,
     },
     {
       id: "metadata",

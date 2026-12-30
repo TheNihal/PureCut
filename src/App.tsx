@@ -1,43 +1,113 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   ArrowLeftRight,
   Combine,
   Eraser,
+  Images,
   Loader2,
   Scissors,
   Upload,
   Wrench,
 } from "lucide-react";
 import { DIST_CHANNEL, SUPPORT_LINKS } from "./config/support";
-import { ConvertInspector, ConvertView } from "./components/ConvertView";
 import { FloatingSupportWidget } from "./components/FloatingSupportWidget";
 import { InspectorPanel, SlimBottomBar } from "./components/InspectorPanel";
-import { JoinInspector, JoinView } from "./components/JoinView";
-import { MetadataRemoverView } from "./components/MetadataRemoverView";
+import { isConvexQuad } from "./utils/perspectiveWarp";
+import {
+  EMPTY_IMAGE_UTILITY_STATE,
+  ImageUtilityItem,
+  ImageUtilityState,
+} from "./utils/imageUtility";
+import {
+  clearImageUtilityHistory,
+  createHistoryStack,
+  ImageStateSnapshot,
+  pushHistory,
+  pushImageUtilityHistory,
+  redoHistory,
+  redoImageUtilityHistory,
+  revokeBlobUrls,
+  undoHistory,
+  undoImageUtilityHistory,
+} from "./utils/undoHistory";
 import { LogDrawer, RenameSheet } from "./components/ProgressAndLog";
-import { SettingsSheet } from "./components/SettingsSheet";
-import { SetupScreen } from "./components/SetupScreen";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
-import {
-  getToolsOutputExt,
-  ToolsInspector,
-  ToolsView,
-} from "./components/ToolsView";
 import { TrimInspector, TrimView } from "./components/TrimView";
+import type { ZipEntryInput } from "./utils/webMediaProbe";
+import {
+  getBrowserMemoryWarning,
+  resolveUniqueFilename,
+  triggerBrowserDownload,
+} from "./utils/webFileHelpers";
+
+const ConvertView = lazy(() =>
+  import("./components/ConvertView").then((m) => ({ default: m.ConvertView })),
+);
+const ConvertInspector = lazy(() =>
+  import("./components/ConvertView").then((m) => ({ default: m.ConvertInspector })),
+);
+const JoinView = lazy(() =>
+  import("./components/JoinView").then((m) => ({ default: m.JoinView })),
+);
+const JoinInspector = lazy(() =>
+  import("./components/JoinView").then((m) => ({ default: m.JoinInspector })),
+);
+const ImageUtilityView = lazy(() =>
+  import("./components/ImageUtilityView").then((m) => ({ default: m.ImageUtilityView })),
+);
+const ImageUtilityInspector = lazy(() =>
+  import("./components/ImageUtilityView").then((m) => ({ default: m.ImageUtilityInspector })),
+);
+const MetadataRemoverView = lazy(() =>
+  import("./components/MetadataRemoverView").then((m) => ({ default: m.MetadataRemoverView })),
+);
+const ToolsView = lazy(() =>
+  import("./components/ToolsView").then((m) => ({ default: m.ToolsView })),
+);
+const ToolsInspector = lazy(() =>
+  import("./components/ToolsView").then((m) => ({ default: m.ToolsInspector })),
+);
+const SettingsSheet = lazy(() =>
+  import("./components/SettingsSheet").then((m) => ({ default: m.SettingsSheet })),
+);
+const SetupScreen = lazy(() =>
+  import("./components/SetupScreen").then((m) => ({ default: m.SetupScreen })),
+);
+
+const loadWasmBridge = () => import("./utils/wasmBridge");
+const loadWebMediaProbe = () => import("./utils/webMediaProbe");
+const loadImageUtilityEngine = () => import("./utils/imageUtilityEngine");
+
+function getToolsOutputExt(state: ToolsScreenState): string {
+  if (state.subMode === "compress") return state.compressFormat;
+  if (state.subMode === "transform") return state.transform?.format ?? "mp4";
+  if (state.subMode === "gif") return "gif";
+  if (state.subMode === "cover") {
+    const ext = (state.video?.ext || "mp4").toLowerCase();
+    return ext === "mkv" || ext === "mov" ? ext : "mp4";
+  }
+  if (state.audioAction === "remove") return state.video?.ext || "mkv";
+  return state.audioExtractFormat;
+}
+
+const MAX_RETAINED_BATCH_ZIP_BYTES = 256 * 1024 * 1024;
+
+const ViewFallback = () => (
+  <div className="flex-1 min-h-0 flex items-center justify-center text-[var(--text-muted)] text-[12px] gap-2">
+    <Loader2 className="w-4 h-4 animate-spin" />
+    <span>Loading workspace…</span>
+  </div>
+);
 import {
   DEFAULT_SETTINGS,
   FFMPEG_RELEASE_META,
   FULL_ENCODERS,
-  INITIAL_LOGS,
   LIMITED_ENCODERS,
-  MOCK_CONVERT_ITEMS,
-  MOCK_EXISTING_FILES,
   MOCK_JOIN_MATCHING,
   MOCK_JOIN_MISMATCHED,
-  MOCK_TRIM_VIDEO,
 } from "./data/mockData";
 import {
   NewQueueJobInput,
@@ -91,10 +161,17 @@ import {
   applyTrimRestoreToReadyState,
   buildNewQueueJobInput,
   buildSessionSnapshot,
+  makeMissingMediaPlaceholder,
   resolveEffectiveOutputDirAndFormats,
   restoreConvertItemsFromProbe,
   restoreJoinClipsFromProbe,
 } from "./utils/sessionRestore";
+import { formatQueueCompleteSummary } from "./utils/hwAccel";
+import {
+  DEFAULT_TRANSFORM_CONFIG,
+  getSnapshotMimeType,
+  getSnapshotQualityValue,
+} from "./utils/transformPlanner";
 import {
   AppUpdateState,
   downloadSignedUpdate,
@@ -146,6 +223,7 @@ import {
   tauriRetryQueueJob,
   tauriRunSingleJobNow,
   tauriSaveFrame,
+  tauriSaveImageBytes,
   tauriSaveSession,
   tauriSaveSettings,
   tauriSelectManualFfmpeg,
@@ -165,6 +243,8 @@ import {
 
 const INSPECTOR_STORAGE_KEY = "videotool.inspectorOpen";
 const SIDEBAR_STORAGE_KEY = "videotool.sidebarOpen";
+const WEB_SESSION_STORAGE_KEY = "purecut.webSession.v1";
+const WEB_QUEUE_STORAGE_KEY = "purecut.webQueue.v1";
 
 const EMPTY_QUEUE_STATE: QueueStatePayload = {
   jobs: [],
@@ -173,6 +253,59 @@ const EMPTY_QUEUE_STATE: QueueStatePayload = {
   pauseAfterCurrent: false,
   missingSessionPaths: [],
 };
+
+function readStoredWebSession(): PersistedSession | null {
+  try {
+    const raw = localStorage.getItem(WEB_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedSession>;
+    if (!parsed || typeof parsed !== "object" || !parsed.activeTab) return null;
+    return parsed as PersistedSession;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredWebSession(session: PersistedSession): void {
+  try {
+    localStorage.setItem(WEB_SESSION_STORAGE_KEY, JSON.stringify(session));
+  } catch {
+    // Storage quota full or unavailable — ignore silently in browser.
+  }
+}
+
+function readStoredWebQueue(): QueuedJobRecord[] {
+  try {
+    const raw = localStorage.getItem(WEB_QUEUE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is QueuedJobRecord => Boolean(item && typeof item.id === "string" && item.payload))
+      .map((item) => {
+        const nextStatus = item.status === "running" ? "pending" : item.status;
+        // Browsers cannot retain raw disk handles across page reloads;
+        // mark pending/restored jobs as needing re-selection without wiping them.
+        const needsReattach =
+          nextStatus === "pending" && Array.isArray(item.sourcePaths) && item.sourcePaths.length > 0;
+        return {
+          ...item,
+          status: nextStatus,
+          missingSources: needsReattach ? [...item.sourcePaths] : item.missingSources ?? [],
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredWebQueue(jobs: readonly QueuedJobRecord[]): void {
+  try {
+    localStorage.setItem(WEB_QUEUE_STORAGE_KEY, JSON.stringify(jobs));
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
 
 function nowStamp(): string {
   return new Date().toTimeString().slice(0, 8);
@@ -251,10 +384,6 @@ function parseOutputFormat(val: string | undefined, fallback: OutputFormat): Out
     : fallback;
 }
 
-const MOCK_WAVEFORM_PEAKS = Array.from({ length: 80 }, (_, i) =>
-  Number((0.2 + 0.6 * Math.abs(Math.sin(i * 0.35))).toFixed(2)),
-);
-
 const IDLE_INSTALL: FfmpegInstallState = {
   phase: "idle",
   downloadedBytes: 0,
@@ -288,46 +417,11 @@ const EMPTY_TRIM_STATE: TrimScreenState = {
   cover: null,
 };
 
-const MOCK_INITIAL_TRIM_STATE: TrimScreenState = {
-  video: MOCK_TRIM_VIDEO,
-  workingVideo: MOCK_TRIM_VIDEO,
-  workingRaw: null,
-  previewUrl: null,
-  previewMode: null,
-  prepStatus: null,
-  keyframesLoading: false,
-  thumbnails: [],
-  waveform: MOCK_WAVEFORM_PEAKS,
-  showWaveform: true,
-  playbackSpeed: 1,
-  currentTime: 42.5,
-  startTime: 42.5,
-  endTime: 145.0,
-  multiCut: false,
-  segments: [
-    { id: "mock-seg-1", start: 42.5, end: 145.0, keep: true },
-  ],
-  activeSegmentId: "mock-seg-1",
-  exportMode: "merge",
-  skipCutParts: true,
-  format: "mkv",
-  exact: false,
-  outputStem: `${MOCK_TRIM_VIDEO.stem}_trimmed`,
-  cover: null,
-};
-
 const EMPTY_JOIN_STATE: JoinScreenState = {
   clips: [],
   presetMode: "matching",
   format: "mkv",
   outputStem: "joined",
-};
-
-const INITIAL_JOIN_STATE: JoinScreenState = {
-  clips: MOCK_JOIN_MATCHING,
-  presetMode: "matching",
-  format: "mkv",
-  outputStem: `${MOCK_JOIN_MATCHING[0].stem}_joined`,
 };
 
 const EMPTY_TOOLS_STATE: ToolsScreenState = {
@@ -346,13 +440,6 @@ const EMPTY_TOOLS_STATE: ToolsScreenState = {
   audioExtractFormat: "mp3",
   cover: null,
   outputStem: "",
-};
-
-const MOCK_INITIAL_TOOLS_STATE: ToolsScreenState = {
-  ...EMPTY_TOOLS_STATE,
-  video: MOCK_TRIM_VIDEO,
-  gifEnd: 6,
-  outputStem: `${MOCK_TRIM_VIDEO.stem}_compressed`,
 };
 
 export function App() {
@@ -375,6 +462,8 @@ export function App() {
           autoCheckUpdates: true,
           autoDownloadUpdates: false,
           lastUpdateCheckMs: 0,
+          hwAccelMode: "auto",
+          notifyOnQueueComplete: true,
         }
       : DEFAULT_SETTINGS,
   );
@@ -382,6 +471,10 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsFocusSection, setSettingsFocusSection] = useState<"support" | null>(null);
   const [metadataBusy, setMetadataBusy] = useState(false);
+  const [metadataMounted, setMetadataMounted] = useState(false);
+  useEffect(() => {
+    if (activeTab === "metadata") setMetadataMounted(true);
+  }, [activeTab]);
   const [updateState, setUpdateState] = useState<AppUpdateState>(INITIAL_UPDATE_STATE);
   const [storeLicense, setStoreLicense] = useState<StoreLicenseStatus | null>(null);
   const [storeError, setStoreError] = useState<string | null>(null);
@@ -409,9 +502,7 @@ export function App() {
 
   // Per-session output folder override (empty = same as source / settings default)
   const [outputDir, setOutputDir] = useState("");
-  const [existingFiles, setExistingFiles] = useState<Set<string>>(() =>
-    inTauri ? new Set<string>() : new Set(MOCK_EXISTING_FILES),
-  );
+  const [existingFiles, setExistingFiles] = useState<Set<string>>(() => new Set<string>());
   const [resolvedConvertMap, setResolvedConvertMap] = useState<
     Record<string, { fullPath: string; finalStem: string; collisionAdjusted: boolean }>
   >({});
@@ -435,32 +526,60 @@ export function App() {
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>([]);
 
   // Persistent per-screen states
-  const [trimState, setTrimState] = useState<TrimScreenState>(() =>
-    inTauri ? EMPTY_TRIM_STATE : MOCK_INITIAL_TRIM_STATE,
-  );
+  const [trimState, setTrimState] = useState<TrimScreenState>(EMPTY_TRIM_STATE);
   const [trimTimeError, setTrimTimeError] = useState<string | null>(null);
   const trimGenRef = useRef<number>(0);
 
-  const [convertState, setConvertState] = useState<ConvertScreenState>(() => ({
+  const [convertState, setConvertState] = useState<ConvertScreenState>({
     mode: "media",
-    items: inTauri ? [] : MOCK_CONVERT_ITEMS,
-    focusedId: inTauri ? null : (MOCK_CONVERT_ITEMS[0]?.id ?? null),
+    items: [],
+    focusedId: null,
     format: "mkv",
     imageFormat: "png",
     imageQuality: "balanced",
+    imageMaxDimension: 0,
     keepMetadata: false,
     reencode: false,
     pattern: "{name}_{n}",
     cover: null,
-  }));
+  });
   const convertStateRef = useRef(convertState);
   convertStateRef.current = convertState;
-  const [joinState, setJoinState] = useState<JoinScreenState>(() =>
-    inTauri ? EMPTY_JOIN_STATE : INITIAL_JOIN_STATE,
+  const [joinState, setJoinState] = useState<JoinScreenState>(EMPTY_JOIN_STATE);
+  const [toolsState, setToolsState] = useState<ToolsScreenState>(EMPTY_TOOLS_STATE);
+  const [toolsPreviewUrl, setToolsPreviewUrl] = useState<string | null>(null);
+  const [imageUtilityState, setImageUtilityState] = useState<ImageUtilityState>(
+    EMPTY_IMAGE_UTILITY_STATE,
   );
-  const [toolsState, setToolsState] = useState<ToolsScreenState>(() =>
-    inTauri ? EMPTY_TOOLS_STATE : MOCK_INITIAL_TOOLS_STATE,
+  const imageUtilityStateRef = useRef(imageUtilityState);
+  imageUtilityStateRef.current = imageUtilityState;
+
+  // Universal per-tab Undo/Redo history stacks
+  const trimStateRef = useRef(trimState);
+  trimStateRef.current = trimState;
+  const toolsStateRef = useRef(toolsState);
+  toolsStateRef.current = toolsState;
+  const joinStateRef = useRef(joinState);
+  joinStateRef.current = joinState;
+
+  const imgHistoryRef = useRef(
+    createHistoryStack<ImageStateSnapshot<ImageUtilityState, ImageUtilityItem>>(),
   );
+  const trimHistoryRef = useRef(createHistoryStack<TrimScreenState>());
+  const toolsHistoryRef = useRef(createHistoryStack<ToolsScreenState>());
+  const convertHistoryRef = useRef(createHistoryStack<ConvertScreenState>());
+  const joinHistoryRef = useRef(createHistoryStack<JoinScreenState>());
+  const [historyTick, setHistoryTick] = useState(0);
+
+  useEffect(() => {
+    return () => {
+      const cleared = clearImageUtilityHistory(imgHistoryRef.current, []);
+      imgHistoryRef.current = cleared.stack;
+      revokeBlobUrls(cleared.evictedUrls);
+      revokeBlobUrls(imageUtilityStateRef.current.items.map((i) => i.previewUrl));
+    };
+  }, []);
+
   const [joinConfirmOpen, setJoinConfirmOpen] = useState(false);
   const [joinConfirmIntent, setJoinConfirmIntent] = useState<"run" | "queue">("run");
 
@@ -483,8 +602,16 @@ export function App() {
     preserveIcc: true,
   });
   const sessionHydratedRef = useRef<boolean>(false);
+  const [sessionHydrated, setSessionHydrated] = useState(false);
   const lastSavedSessionBodyRef = useRef<string | null>(null);
   const pendingTrimRestoreRef = useRef<PersistedTrimSession | null>(null);
+  const webFilesRef = useRef<Map<string, File>>(new Map());
+  const webQueueCancelRef = useRef<boolean>(false);
+  const webPauseAfterCurrentRef = useRef<boolean>(false);
+  const webQueueJobsRef = useRef<QueuedJobRecord[]>([]);
+  webQueueJobsRef.current = queueState.jobs;
+  const lastBatchZipRef = useRef<{ name: string; entries: ZipEntryInput[] } | null>(null);
+  const [lastBatchZipCount, setLastBatchZipCount] = useState(0);
 
   // Job, Rename modal & Log drawer states
   const [job, setJob] = useState<JobStatus>({
@@ -494,7 +621,7 @@ export function App() {
   });
   const [renameOpen, setRenameOpen] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
-  const [logs, setLogs] = useState<LogEntry[]>(() => (inTauri ? [] : INITIAL_LOGS));
+  const [logs, setLogs] = useState<LogEntry[]>([]);
   const [draggingOver, setDraggingOver] = useState(false);
 
   const timerRef = useRef<number | null>(null);
@@ -575,6 +702,8 @@ export function App() {
         autoCheckUpdates: nextSettings.autoCheckUpdates ?? true,
         autoDownloadUpdates: nextSettings.autoDownloadUpdates ?? false,
         lastUpdateCheckMs: nextSettings.lastUpdateCheckMs ?? 0,
+        hwAccelMode: nextSettings.hwAccelMode ?? "auto",
+        notifyOnQueueComplete: nextSettings.notifyOnQueueComplete ?? true,
       }).catch((err) => {
         appendLog("warn", `Could not save settings: ${String(err)}`);
       });
@@ -642,6 +771,8 @@ export function App() {
         autoCheckUpdates: payload.settings.autoCheckUpdates ?? true,
         autoDownloadUpdates: Boolean(payload.settings.autoDownloadUpdates),
         lastUpdateCheckMs: payload.settings.lastUpdateCheckMs ?? 0,
+        hwAccelMode: payload.settings.hwAccelMode ?? "auto",
+        notifyOnQueueComplete: payload.settings.notifyOnQueueComplete ?? true,
       });
       if (ff) {
         appendLog(
@@ -873,6 +1004,7 @@ export function App() {
       } finally {
         if (active) {
           sessionHydratedRef.current = true;
+          setSessionHydrated(true);
           setStartupLoading(false);
         }
       }
@@ -938,9 +1070,139 @@ export function App() {
     });
   }, []);
 
-  // Debounced auto-save for persisted workspace session
+  // Web-mode localStorage hydration (NEVER auto-runs pending queue jobs on load)
   useEffect(() => {
-    if (!inTauri || !sessionHydratedRef.current) return;
+    if (inTauri || sessionHydratedRef.current) return;
+    const savedSession = readStoredWebSession();
+    const savedQueue = readStoredWebQueue();
+
+    if (savedQueue.length > 0) {
+      const missingPaths = Array.from(
+        new Set(savedQueue.flatMap((j) => j.missingSources ?? [])),
+      );
+      webQueueJobsRef.current = savedQueue;
+      setQueueState({
+        jobs: savedQueue,
+        running: false,
+        activeJobId: null,
+        pauseAfterCurrent: false,
+        missingSessionPaths: missingPaths,
+      });
+    }
+
+    if (savedSession) {
+      lastSavedSessionBodyRef.current = serializeSessionBody(savedSession);
+      if (savedSession.activeTab) {
+        setActiveTab(savedSession.activeTab);
+      }
+      if (typeof savedSession.outputDir === "string") {
+        setOutputDir(savedSession.outputDir);
+      }
+      if (savedSession.trim) {
+        const t = savedSession.trim;
+        setTrimState((prev) => ({
+          ...prev,
+          currentTime: t.currentTime ?? prev.currentTime,
+          startTime: t.startTime ?? prev.startTime,
+          endTime: t.endTime ?? prev.endTime,
+          multiCut: Boolean(t.multiCut),
+          segments: Array.isArray(t.segments) && t.segments.length > 0 ? t.segments : prev.segments,
+          activeSegmentId: t.activeSegmentId ?? prev.activeSegmentId,
+          exportMode: t.exportMode ?? prev.exportMode,
+          skipCutParts: t.skipCutParts ?? prev.skipCutParts,
+          format: parseVideoFormat(t.format, prev.format),
+          exact: Boolean(t.exact),
+          outputStem: t.outputStem || prev.outputStem,
+          showWaveform: t.showWaveform ?? prev.showWaveform,
+          playbackSpeed: t.playbackSpeed ?? prev.playbackSpeed,
+        }));
+        if (t.originalPath) {
+          setMissingTrimPath(t.originalPath);
+        }
+      }
+      if (savedSession.convert) {
+        const c = savedSession.convert;
+        const restoredItems: ConvertItem[] = Array.isArray(c.items)
+          ? c.items.map((item) => ({
+              id: item.id,
+              media: makeMissingMediaPlaceholder(item.inputPath, item.id),
+              outputStem: item.outputStem,
+              selected: Boolean(item.selected),
+            }))
+          : [];
+        setConvertState((prev) => ({
+          ...prev,
+          mode: c.mode ?? prev.mode,
+          items: restoredItems.length > 0 ? restoredItems : prev.items,
+          focusedId: restoredItems.length > 0 ? (c.focusedId ?? restoredItems[0]?.id ?? null) : prev.focusedId,
+          format: parseOutputFormat(c.format, prev.format),
+          imageFormat: c.imageFormat ?? prev.imageFormat,
+          imageQuality: c.imageQuality ?? prev.imageQuality,
+          imageMaxDimension: c.imageMaxDimension ?? prev.imageMaxDimension ?? 0,
+          keepMetadata: Boolean(c.keepMetadata),
+          reencode: Boolean(c.reencode),
+          pattern: c.pattern || prev.pattern,
+        }));
+      }
+      if (savedSession.join) {
+        const j = savedSession.join;
+        const restoredClips = Array.isArray(j.clips)
+          ? j.clips.map((clip) => makeMissingMediaPlaceholder(clip.inputPath, clip.id))
+          : [];
+        setJoinState((prev) => ({
+          ...prev,
+          clips: restoredClips.length > 0 ? restoredClips : prev.clips,
+          presetMode: j.presetMode ?? prev.presetMode,
+          format: parseVideoFormat(j.format, prev.format),
+          outputStem: j.outputStem || prev.outputStem,
+        }));
+      }
+      if (savedSession.tools) {
+        const tl = savedSession.tools;
+        setToolsState((prev) => ({
+          ...prev,
+          subMode: tl.subMode ?? prev.subMode,
+          compressPreset: tl.compressPreset ?? prev.compressPreset,
+          targetSizeMb: tl.targetSizeMb ?? prev.targetSizeMb,
+          maxHeight: tl.maxHeight ?? prev.maxHeight,
+          allowUpscale: Boolean(tl.allowUpscale),
+          compressFormat: tl.compressFormat === "mkv" ? "mkv" : "mp4",
+          gifStart: tl.gifStart ?? prev.gifStart,
+          gifEnd: tl.gifEnd ?? prev.gifEnd,
+          gifFps: tl.gifFps ?? prev.gifFps,
+          gifWidth: tl.gifWidth ?? prev.gifWidth,
+          audioAction: tl.audioAction ?? prev.audioAction,
+          audioExtractFormat: tl.audioExtractFormat ?? prev.audioExtractFormat,
+          transform: tl.transform ?? prev.transform,
+          outputStem: tl.outputStem || prev.outputStem,
+        }));
+        if (tl.inputPath) {
+          setMissingToolsPath(tl.inputPath);
+        }
+      }
+      if (savedSession.metadata) {
+        setMetadataRestoredConfig(savedSession.metadata);
+        setMetadataPersistState(savedSession.metadata);
+      }
+      appendLog(
+        "info",
+        `Restored web session from localStorage${savedQueue.length > 0 ? ` (${savedQueue.length} queued job${savedQueue.length === 1 ? "" : "s"} paused — re-attach files and click Start Queue)` : ""}.`,
+      );
+    }
+
+    sessionHydratedRef.current = true;
+    setSessionHydrated(true);
+  }, [inTauri, appendLog]);
+
+  // Persist web queue changes immediately to localStorage (only after hydrated state commits)
+  useEffect(() => {
+    if (inTauri || !sessionHydrated) return;
+    writeStoredWebQueue(queueState.jobs);
+  }, [inTauri, sessionHydrated, queueState.jobs]);
+
+  // Debounced auto-save for persisted workspace session (Tauri + Web localStorage)
+  useEffect(() => {
+    if (!sessionHydrated) return;
     const snap = buildCurrentSessionSnapshot();
     const serializedBody = serializeSessionBody(snap);
     if (serializedBody === lastSavedSessionBodyRef.current) return;
@@ -950,14 +1212,19 @@ export function App() {
       const latestBody = serializeSessionBody(latest);
       if (latestBody === lastSavedSessionBodyRef.current) return;
       lastSavedSessionBodyRef.current = latestBody;
-      void tauriSaveSession(latest).catch((err) => {
-        appendLog("warn", `Could not save session: ${String(err)}`);
-      });
+      if (inTauri) {
+        void tauriSaveSession(latest).catch((err) => {
+          appendLog("warn", `Could not save session: ${String(err)}`);
+        });
+      } else {
+        writeStoredWebSession(latest);
+      }
     }, 400);
 
     return () => window.clearTimeout(timer);
   }, [
     inTauri,
+    sessionHydrated,
     activeTab,
     outputDir,
     trimState,
@@ -971,18 +1238,60 @@ export function App() {
     appendLog,
   ]);
 
-  // Flush session snapshot immediately before window unload
+  // Flush session snapshot & warn if closing tab mid-export
   useEffect(() => {
-    if (!inTauri) return;
-    const handleBeforeUnload = () => {
-      if (!sessionHydratedRef.current) return;
-      const latest = buildCurrentSessionSnapshot();
-      lastSavedSessionBodyRef.current = serializeSessionBody(latest);
-      void tauriSaveSession(latest).catch(() => {});
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (sessionHydrated) {
+        const latest = buildCurrentSessionSnapshot();
+        lastSavedSessionBodyRef.current = serializeSessionBody(latest);
+        if (inTauri) {
+          void tauriSaveSession(latest).catch(() => {});
+        } else {
+          writeStoredWebSession(latest);
+          writeStoredWebQueue(webQueueJobsRef.current);
+        }
+      }
+      if (!inTauri && (queueRunningRef.current || metadataBusy)) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [inTauri, buildCurrentSessionSnapshot]);
+  }, [inTauri, sessionHydrated, metadataBusy, buildCurrentSessionSnapshot]);
+
+  // Fire a single OS/browser notification when a queued batch finishes draining
+  const prevQueueRunningRef = useRef<boolean>(false);
+  useEffect(() => {
+    const wasRunning = prevQueueRunningRef.current;
+    prevQueueRunningRef.current = queueState.running;
+    if (!wasRunning || queueState.running) return;
+    if (settings.notifyOnQueueComplete === false) return;
+
+    const completed = queueState.jobs.filter((j) => j.status === "completed").length;
+    const failed = queueState.jobs.filter((j) => j.status === "failed").length;
+    const cancelled = queueState.jobs.filter((j) => j.status === "cancelled").length;
+    if (completed + failed + cancelled === 0) return;
+
+    const summary = formatQueueCompleteSummary({ completed, failed, cancelled });
+    appendLog(failed > 0 ? "warn" : "success", `${summary.title}: ${summary.body}`);
+
+    if (typeof window !== "undefined" && "Notification" in window) {
+      if (Notification.permission === "granted") {
+        try {
+          const n = new Notification(summary.title, { body: summary.body });
+          n.onclick = () => {
+            window.focus();
+            n.close();
+          };
+        } catch {
+          // Notification API may be restricted in sandboxed frames
+        }
+      } else if (Notification.permission === "default" && !inTauri) {
+        void Notification.requestPermission().catch(() => {});
+      }
+    }
+  }, [queueState.running, queueState.jobs, settings.notifyOnQueueComplete, inTauri, appendLog]);
 
   const jobEtaRef = useRef<{
     startedAt: number;
@@ -1223,13 +1532,225 @@ export function App() {
     };
   }, [inTauri, appendLog, recordRecentFiles]);
 
+  const loadTrimBrowserFile = useCallback(
+    async (file: File) => {
+      pendingTrimRestoreRef.current = null;
+      setMissingTrimPath(null);
+      setTrimTimeError(null);
+      const gen = (trimGenRef.current += 1);
+      webFilesRef.current.set(file.name, file);
+      const memWarn = getBrowserMemoryWarning(file.size);
+      if (memWarn) appendLog("warn", `${file.name}: ${memWarn}`);
+
+      setTrimState((prev) => ({
+        ...EMPTY_TRIM_STATE,
+        format: prev.format,
+        exact: prev.exact,
+        showWaveform: prev.showWaveform,
+        playbackSpeed: prev.playbackSpeed,
+        cover: prev.cover,
+        prepStatus: "Reading file locally…",
+      }));
+
+      try {
+        const { probeBrowserFile, extractWebWaveformPeaks } = await loadWebMediaProbe();
+        const { media, previewUrl, playable } = await probeBrowserFile(file);
+        if (gen !== trimGenRef.current) {
+          URL.revokeObjectURL(previewUrl);
+          return;
+        }
+        const dur = media.duration ?? 0;
+        const initSegs = createInitialSegments(0, dur);
+        setTrimState((prev) => ({
+          ...prev,
+          video: media,
+          workingVideo: media,
+          workingRaw: null,
+          previewUrl: playable ? previewUrl : null,
+          previewMode: playable ? "direct" : null,
+          prepStatus: null,
+          keyframesLoading: false,
+          thumbnails: media.thumbnail ? [media.thumbnail] : [],
+          waveform: [],
+          currentTime: 0,
+          startTime: 0,
+          endTime: dur,
+          multiCut: false,
+          segments: initSegs,
+          activeSegmentId: initSegs[0]?.id ?? null,
+          exportMode: "merge",
+          skipCutParts: true,
+          outputStem: `${media.stem}_trimmed`,
+        }));
+        if (!playable) {
+          appendLog(
+            "warn",
+            `${file.name}: Browser preview codec unavailable — you can still enter timestamps and export via ffmpeg.wasm.`,
+          );
+        } else {
+          appendLog("info", `Loaded for Trim (browser local): ${file.name}`);
+        }
+        void extractWebWaveformPeaks(file, 80, media.duration)
+          .then((peaks) => {
+            if (!peaks || gen !== trimGenRef.current) return;
+            setTrimState((prev) => ({ ...prev, waveform: peaks }));
+          })
+          .catch(() => {});
+      } catch (err) {
+        if (gen !== trimGenRef.current) return;
+        setTrimState((prev) => ({ ...prev, prepStatus: null }));
+        appendLog("error", `Could not load ${file.name}: ${String(err)}`);
+      }
+    },
+    [appendLog],
+  );
+
+  const loadToolsBrowserFile = useCallback(
+    async (file: File) => {
+      setMissingToolsPath(null);
+      webFilesRef.current.set(file.name, file);
+      const memWarn = getBrowserMemoryWarning(file.size);
+      if (memWarn) appendLog("warn", `${file.name}: ${memWarn}`);
+      try {
+        const { probeBrowserFile } = await loadWebMediaProbe();
+        const { media, previewUrl } = await probeBrowserFile(file);
+        setToolsPreviewUrl((prev) => {
+          if (prev && prev.startsWith("blob:")) URL.revokeObjectURL(prev);
+          return previewUrl;
+        });
+        const origMb = media.sizeBytes / (1024 * 1024);
+        const smartTargetMb =
+          origMb > 0 ? Math.max(1, Math.min(25, Math.floor(origMb * 0.6))) : 10;
+        setToolsState((prev) => {
+          const suffix =
+            prev.subMode === "gif"
+              ? "_clip"
+              : prev.subMode === "cover"
+                ? "_thumbnail"
+                : prev.subMode === "transform"
+                  ? "_cropped"
+                  : prev.subMode === "audio"
+                    ? prev.audioAction === "remove"
+                      ? "_muted"
+                      : "_audio"
+                    : "_compressed";
+          return {
+            ...prev,
+            video: media,
+            targetSizeMb: smartTargetMb,
+            gifStart: 0,
+            gifEnd: Math.min(10, Math.max(1, media.duration ?? 5)),
+            outputStem: `${media.stem}${suffix}`,
+          };
+        });
+        appendLog("info", `Loaded into Tools (browser local): ${file.name}`);
+      } catch (err) {
+        appendLog("error", `Could not inspect ${file.name}: ${String(err)}`);
+      }
+    },
+    [appendLog],
+  );
+
+  const addConvertBrowserFiles = useCallback(
+    async (files: File[]) => {
+      if (!files.length) return;
+      const probed: Array<{ item: ConvertItem; isImg: boolean }> = [];
+      const { probeBrowserFile, isBrowserImageFile } = await loadWebMediaProbe();
+      for (const file of files) {
+        webFilesRef.current.set(file.name, file);
+        const memWarn = getBrowserMemoryWarning(file.size);
+        if (memWarn) appendLog("warn", `${file.name}: ${memWarn}`);
+        try {
+          const { media } = await probeBrowserFile(file);
+          probed.push({
+            isImg: isBrowserImageFile(file),
+            item: {
+              id: media.id,
+              media,
+              outputStem: `${media.stem}_converted`,
+              selected: false,
+            },
+          });
+        } catch (err) {
+          appendLog("warn", `Could not inspect ${file.name}: ${String(err)}`);
+        }
+      }
+      if (probed.length === 0) return;
+
+      const cur = convertStateRef.current;
+      const targetMode =
+        cur.items.length === 0
+          ? probed[0].isImg
+            ? "image"
+            : "media"
+          : cur.mode;
+      const matching = probed
+        .filter((p) => (p.isImg ? "image" : "media") === targetMode)
+        .map((p) => p.item);
+      const rejected = probed.length - matching.length;
+      if (rejected > 0) {
+        appendLog(
+          "warn",
+          `Skipped ${rejected} ${targetMode === "image" ? "video/audio" : "image"} file(s) — Convert cannot mix videos and images in one batch. Clear the queue or switch modes.`,
+        );
+      }
+      if (matching.length === 0) return;
+
+      setConvertState((prev) => ({
+        ...prev,
+        mode: prev.items.length === 0 ? targetMode : prev.mode,
+        items: [...prev.items, ...matching],
+        focusedId: prev.focusedId ?? matching[0].id,
+      }));
+      if (activeTab !== "convert") setActiveTab("convert");
+      appendLog(
+        "info",
+        `Added ${matching.length} ${targetMode === "image" ? "image" : "file"}(s) to Convert queue (browser local).`,
+      );
+    },
+    [activeTab, appendLog],
+  );
+
+  const addJoinBrowserFiles = useCallback(
+    async (files: File[]) => {
+      if (!files.length) return;
+      const newClips: MediaInfo[] = [];
+      const { probeBrowserFile } = await loadWebMediaProbe();
+      for (const file of files) {
+        webFilesRef.current.set(file.name, file);
+        const memWarn = getBrowserMemoryWarning(file.size);
+        if (memWarn) appendLog("warn", `${file.name}: ${memWarn}`);
+        try {
+          const { media } = await probeBrowserFile(file);
+          newClips.push(media);
+        } catch (err) {
+          appendLog("warn", `Could not inspect ${file.name}: ${String(err)}`);
+        }
+      }
+      if (newClips.length === 0) return;
+      setJoinState((prev) => {
+        const combined = [...prev.clips, ...newClips];
+        const shouldSeedStem =
+          prev.clips.length === 0 || !prev.outputStem || prev.outputStem === "joined";
+        return {
+          ...prev,
+          clips: combined,
+          outputStem: shouldSeedStem ? `${combined[0].stem}_joined` : prev.outputStem,
+        };
+      });
+      appendLog("info", `Added ${newClips.length} clip(s) to Join list (browser local).`);
+    },
+    [appendLog],
+  );
+
   const loadTrimFile = useCallback(
     async (filePath: string) => {
       pendingTrimRestoreRef.current = null;
       setMissingTrimPath(null);
       if (!inTauri) {
-        setTrimState(MOCK_INITIAL_TRIM_STATE);
-        setTrimTimeError(null);
+        const { pickBrowserFiles } = await loadWebMediaProbe();
+        const picked = await pickBrowserFiles({ accept: "video/*,audio/*,.mkv,.avi,.flv,.wmv,.ts,.m4v,.mov,.webm" });
+        if (picked[0]) await loadTrimBrowserFile(picked[0]);
         return;
       }
       if (!settings.ffmpegPath || !ffprobePath) {
@@ -1261,6 +1782,7 @@ export function App() {
     },
     [
       inTauri,
+      loadTrimBrowserFile,
       settings.ffmpegPath,
       settings.encoders,
       ffprobePath,
@@ -1306,48 +1828,12 @@ export function App() {
   const addConvertPaths = useCallback(
     async (paths: string[]) => {
       if (!inTauri) {
-        if (convertStateRef.current.mode === "image") {
-          const mockImg: ConvertItem = {
-            id: "mock-img-1",
-            outputStem: "cover_converted",
-            selected: false,
-            media: {
-              id: "mock-img-m1",
-              path: "F:\\Images\\cover.jpg",
-              fileName: "cover.jpg",
-              stem: "cover",
-              ext: "jpg",
-              folder: "F:\\Images",
-              duration: null,
-              startTime: 0,
-              sizeBytes: 1_250_000,
-              needsRemux: true,
-              previewColor: "from-slate-800 to-slate-900",
-              streams: [
-                {
-                  codecType: "video",
-                  codecName: "mjpeg",
-                  width: 1920,
-                  height: 1080,
-                  pixFmt: "yuvj420p",
-                },
-              ],
-            },
-          };
-          setConvertState((prev) => ({
-            ...prev,
-            items: [mockImg],
-            focusedId: mockImg.id,
-          }));
-          appendLog("info", "[Preview] Loaded sample image into Convert.");
-          return;
-        }
-        setConvertState((prev) => ({
-          ...prev,
-          items: MOCK_CONVERT_ITEMS,
-          focusedId: MOCK_CONVERT_ITEMS[0]?.id ?? null,
-        }));
-        appendLog("info", "[Preview] Loaded sample media files into Convert.");
+        const { pickBrowserFiles } = await loadWebMediaProbe();
+        const picked = await pickBrowserFiles({
+          accept: "video/*,audio/*,image/*,.mkv,.avi,.flv,.wmv,.ts,.m4v,.mov,.webm,.heic,.heif,.avif,.tif,.tiff",
+          multiple: true,
+        });
+        if (picked.length > 0) await addConvertBrowserFiles(picked);
         return;
       }
       if (!paths.length) return;
@@ -1412,16 +1898,21 @@ export function App() {
         appendLog("error", `Failed to inspect dropped files: ${String(err)}`);
       }
     },
-    [inTauri, ffprobePath, activeTab, appendLog, recordRecentFiles],
+    [inTauri, addConvertBrowserFiles, ffprobePath, activeTab, appendLog, recordRecentFiles],
   );
 
   const addJoinPaths = useCallback(
     async (paths: string[]) => {
-      if (!paths.length) return;
       if (!inTauri) {
-        setJoinState(INITIAL_JOIN_STATE);
+        const { pickBrowserFiles } = await loadWebMediaProbe();
+        const picked = await pickBrowserFiles({
+          accept: "video/*,.mkv,.avi,.flv,.wmv,.ts,.m4v,.mov,.webm",
+          multiple: true,
+        });
+        if (picked.length > 0) await addJoinBrowserFiles(picked);
         return;
       }
+      if (!paths.length) return;
       if (!ffprobePath) {
         appendLog("warn", "FFprobe is not ready yet.");
         return;
@@ -1477,20 +1968,18 @@ export function App() {
         appendLog("error", `Failed to inspect clips for Join: ${String(err)}`);
       }
     },
-    [inTauri, ffprobePath, settings.ffmpegPath, appendLog, recordRecentFiles],
+    [inTauri, addJoinBrowserFiles, ffprobePath, settings.ffmpegPath, appendLog, recordRecentFiles],
   );
 
   const loadToolsFile = useCallback(
     async (filePath: string) => {
       setMissingToolsPath(null);
       if (!inTauri) {
-        setToolsState((prev) => ({
-          ...prev,
-          video: MOCK_TRIM_VIDEO,
-          gifStart: 0,
-          gifEnd: 6,
-          outputStem: `${MOCK_TRIM_VIDEO.stem}_compressed`,
-        }));
+        const { pickBrowserFiles } = await loadWebMediaProbe();
+        const picked = await pickBrowserFiles({
+          accept: "video/*,audio/*,.mkv,.avi,.flv,.wmv,.ts,.m4v,.mov,.webm",
+        });
+        if (picked[0]) await loadToolsBrowserFile(picked[0]);
         return;
       }
       if (!ffprobePath) {
@@ -1509,11 +1998,13 @@ export function App() {
               ? "_clip"
               : toolsState.subMode === "cover"
                 ? "_thumbnail"
-                : toolsState.subMode === "audio"
-                  ? toolsState.audioAction === "remove"
-                    ? "_muted"
-                    : "_audio"
-                  : "_compressed";
+                : toolsState.subMode === "transform"
+                  ? "_cropped"
+                  : toolsState.subMode === "audio"
+                    ? toolsState.audioAction === "remove"
+                      ? "_muted"
+                      : "_audio"
+                    : "_compressed";
           const origMb = media.sizeBytes / (1024 * 1024);
           const smartTargetMb =
             origMb > 0 ? Math.max(1, Math.min(25, Math.floor(origMb * 0.6))) : 10;
@@ -1535,7 +2026,7 @@ export function App() {
         appendLog("error", `Could not inspect file for Tools: ${String(err)}`);
       }
     },
-    [inTauri, ffprobePath, toolsState.subMode, toolsState.audioAction, appendLog, recordRecentFiles],
+    [inTauri, loadToolsBrowserFile, ffprobePath, toolsState.subMode, toolsState.audioAction, appendLog, recordRecentFiles],
   );
 
   const handleOpenRecent = useCallback(
@@ -2126,9 +2617,22 @@ export function App() {
         .catch((err) => appendLog("error", `Could not cancel active export: ${String(err)}`));
       return;
     }
+    webQueueCancelRef.current = true;
+    void loadWasmBridge().then((m) => m.cancelWasmJob());
     stopTimer();
+    setQueueState((prev) => ({
+      ...prev,
+      running: false,
+      activeJobId: null,
+      pauseAfterCurrent: false,
+      jobs: prev.jobs.map((j) =>
+        j.status === "running"
+          ? { ...j, status: "cancelled", finishedAtMs: Date.now(), updatedAtMs: Date.now() }
+          : j,
+      ),
+    }));
     setJob({ state: "cancelled", label: "Cancelled", progress: 0 });
-    appendLog("warn", "FFmpeg process killed by user; removed partial output file.");
+    appendLog("warn", "Active browser job cancelled; WASM worker terminated.");
   };
 
   const updateAppSettings = useCallback(
@@ -2483,18 +2987,85 @@ export function App() {
     }
   };
 
-  const handleSaveTrimFrame = async (timestamp: number) => {
+  const captureCanvasFrameBlob = async (
+    format: "png" | "jpg" | "webp",
+    quality: "high" | "balanced" | "small",
+  ): Promise<Blob | null> => {
+    const videoEl = document.querySelector("video") as HTMLVideoElement | null;
+    if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) {
+      return null;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = videoEl.videoWidth;
+    canvas.height = videoEl.videoHeight;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+    const mime = getSnapshotMimeType(format);
+    const q = format === "png" ? undefined : getSnapshotQualityValue(quality);
+    return new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), mime, q),
+    );
+  };
+
+  const handleSaveTrimFrame = async (
+    timestamp: number,
+    options?: { format: "png" | "jpg" | "webp"; quality: "high" | "balanced" | "small" },
+  ) => {
     const active = trimState.video ?? trimState.workingVideo;
     if (!active) return;
+    const format = options?.format ?? "png";
+    const quality = options?.quality ?? "high";
     const stem = `${active.stem}_frame_${Math.max(0, Math.round(timestamp * 1000))}`;
     if (!inTauri) {
-      const out = resolveOutputPath(
-        outputDir || active.folder,
-        stem,
-        "png",
-        existingFiles,
-      ).fullPath;
-      runMockExport("Saving frame…", `-ss ${timestamp.toFixed(3)} -i "${active.path}" -frames:v 1 "${out}"`, out);
+      try {
+        const blob = await captureCanvasFrameBlob(format, quality);
+        if (blob) {
+          const fileName = `${stem}.${format}`;
+          triggerBrowserDownload(blob, fileName);
+          setJob({
+            state: "success",
+            label: "Frame saved",
+            progress: 100,
+            outputPath: fileName,
+            outputCount: 1,
+          });
+          appendLog("success", `Saved ${format.toUpperCase()} frame via Canvas: ${fileName}`);
+          return;
+        }
+      } catch (err) {
+        appendLog("warn", `Canvas frame capture failed, falling back to ffmpeg.wasm: ${String(err)}`);
+      }
+      const webFile = webFilesRef.current.get(active.path) ?? webFilesRef.current.get(active.fileName);
+      if (!webFile) {
+        appendLog("error", "Could not capture frame: re-attach the source video first.");
+        return;
+      }
+      setJob({ state: "running", label: `Extracting ${format.toUpperCase()} frame…`, progress: 0 });
+      try {
+        const { extractFrameWasm } = await loadWasmBridge();
+        const res = await extractFrameWasm(
+          webFile,
+          timestamp,
+          format,
+          quality,
+          (lvl, txt) => appendLog(lvl, txt),
+          (pct, lbl) => setJob({ state: "running", label: lbl ?? `Extracting ${format.toUpperCase()} frame…`, progress: pct }),
+        );
+        triggerBrowserDownload(res.blob, res.fileName);
+        setJob({
+          state: "success",
+          label: "Frame saved",
+          progress: 100,
+          outputPath: res.fileName,
+          outputCount: 1,
+        });
+        appendLog("success", `Saved ${format.toUpperCase()} frame via ffmpeg.wasm: ${res.fileName}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setJob({ state: "error", label: "Frame failed", progress: 0, errorMessage: msg });
+        appendLog("error", `Could not extract frame: ${msg}`);
+      }
       return;
     }
     if (!settings.ffmpegPath) return;
@@ -2505,6 +3076,8 @@ export function App() {
         timestamp,
         outputStem: stem,
         outputDir,
+        format,
+        quality,
       });
       if (!queueRunningRef.current) {
         setJob({
@@ -2515,9 +3088,143 @@ export function App() {
           outputCount: 1,
         });
       }
-      appendLog("success", `Saved PNG frame: ${savedPath}`);
+      appendLog("success", `Saved ${format.toUpperCase()} frame: ${savedPath}`);
     } catch (err) {
       appendLog("error", `Could not save frame: ${String(err)}`);
+    }
+  };
+
+  const handleCopyTrimFrame = async (timestamp: number): Promise<boolean> => {
+    try {
+      let blob = await captureCanvasFrameBlob("png", "high");
+      if (!blob && !inTauri) {
+        const active = trimState.video ?? trimState.workingVideo;
+        const webFile = active
+          ? webFilesRef.current.get(active.path) ?? webFilesRef.current.get(active.fileName)
+          : undefined;
+        if (webFile) {
+          const { extractFrameWasm } = await loadWasmBridge();
+          const res = await extractFrameWasm(
+            webFile,
+            timestamp,
+            "png",
+            "high",
+            (lvl, txt) => appendLog(lvl, txt),
+          );
+          blob = res.blob;
+        }
+      }
+      if (!blob || !navigator.clipboard || typeof ClipboardItem === "undefined") {
+        appendLog("warn", "Clipboard image copy is unavailable in this browser context.");
+        return false;
+      }
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      appendLog("success", `Copied frame at ${fmtTime(timestamp)} to clipboard.`);
+      return true;
+    } catch (err) {
+      appendLog("warn", `Could not copy frame to clipboard: ${String(err)}`);
+      return false;
+    }
+  };
+
+  const handleSaveTrimBurst = async (options: {
+    format: "png" | "jpg" | "webp";
+    quality: "high" | "balanced" | "small";
+    timestamps: number[];
+  }) => {
+    const active = trimState.video ?? trimState.workingVideo;
+    if (!active || options.timestamps.length === 0) return;
+
+    if (inTauri) {
+      if (!settings.ffmpegPath) return;
+      setJob({
+        state: "running",
+        label: `Saving ${options.timestamps.length} frames…`,
+        progress: 0,
+      });
+      let savedCount = 0;
+      let lastPath = "";
+      for (let i = 0; i < options.timestamps.length; i += 1) {
+        const ts = options.timestamps[i];
+        const stem = `${active.stem}_burst_${String(i + 1).padStart(3, "0")}_${Math.round(ts * 1000)}ms`;
+        try {
+          lastPath = await tauriSaveFrame({
+            ffmpegPath: settings.ffmpegPath,
+            inputPath: trimState.video?.path ?? active.path,
+            timestamp: ts,
+            outputStem: stem,
+            outputDir,
+            format: options.format,
+            quality: options.quality,
+          });
+          savedCount += 1;
+        } catch (err) {
+          appendLog("warn", `Frame ${i + 1} failed: ${String(err)}`);
+        }
+        setJob({
+          state: "running",
+          label: `Saving frame ${i + 1} / ${options.timestamps.length}…`,
+          progress: Math.round(((i + 1) / options.timestamps.length) * 100),
+        });
+      }
+      setJob({
+        state: savedCount > 0 ? "success" : "error",
+        label: `Saved ${savedCount} frames`,
+        progress: 100,
+        outputPath: lastPath || undefined,
+        outputCount: savedCount,
+      });
+      return;
+    }
+
+    const webFile = webFilesRef.current.get(active.path) ?? webFilesRef.current.get(active.fileName);
+    if (!webFile) {
+      appendLog("error", "Re-attach the source video before running a frame burst.");
+      return;
+    }
+    const entries: ZipEntryInput[] = [];
+    setJob({
+      state: "running",
+      label: `Extracting ${options.timestamps.length} frames…`,
+      progress: 0,
+    });
+    try {
+      const [{ extractFrameWasm }, { downloadEntriesAsZip }] = await Promise.all([
+        loadWasmBridge(),
+        loadWebMediaProbe(),
+      ]);
+      for (let i = 0; i < options.timestamps.length; i += 1) {
+        const ts = options.timestamps[i];
+        const res = await extractFrameWasm(
+          webFile,
+          ts,
+          options.format,
+          options.quality,
+          (lvl, txt) => appendLog(lvl, txt),
+        );
+        entries.push({
+          fileName: `${active.stem}_burst_${String(i + 1).padStart(3, "0")}.${options.format}`,
+          blob: res.blob,
+        });
+        setJob({
+          state: "running",
+          label: `Extracting frame ${i + 1} / ${options.timestamps.length}…`,
+          progress: Math.round(((i + 1) / options.timestamps.length) * 100),
+        });
+      }
+      const zipName = await downloadEntriesAsZip(entries, `${active.stem}_frames.zip`);
+      setJob({
+        state: "success",
+        label: `Burst saved (${entries.length} frames)`,
+        progress: 100,
+        outputPath: zipName,
+        outputCount: entries.length,
+      });
+      appendLog("success", `Saved ${entries.length} burst frames into ${zipName}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setJob({ state: "error", label: "Burst failed", progress: 0, errorMessage: msg });
+      appendLog("error", `Frame burst failed: ${msg}`);
     }
   };
 
@@ -2689,11 +3396,249 @@ export function App() {
         video: media,
         outputStem: prev.outputStem || `${media.stem}_compressed`,
       }));
-      appendLog("info", `Restored Tools file: ${media.fileName}`);
+      appendLog("info", `Restored Video Utility file: ${media.fileName}`);
     } catch (err) {
-      appendLog("warn", `Could not reload Tools file: ${String(err)}`);
+      appendLog("warn", `Could not reload Video Utility file: ${String(err)}`);
     }
   }, [missingToolsPath, inTauri, ffprobePath, appendLog]);
+
+  const executeWebQueuePayload = useCallback(
+    async (
+      payload: QueuedJobRecord["payload"],
+      onProgress: (pct: number, label?: string) => void,
+    ): Promise<{ outputPath: string; outputCount: number }> => {
+      const taken = new Set<string>();
+      lastBatchZipRef.current = null;
+      setLastBatchZipCount(0);
+      const getFile = (p: string): File => {
+        const hit = webFilesRef.current.get(p);
+        if (!hit) {
+          throw new Error(
+            `Source file not attached in browser memory: ${p.split(/[\\/]/).pop() || p}. Re-attach the file and click Retry.`,
+          );
+        }
+        return hit;
+      };
+
+      const retainBatchZip = (name: string, entries: ZipEntryInput[]) => {
+        const total = entries.reduce((sum, e) => sum + e.blob.size, 0);
+        if (entries.length >= 2 && total <= MAX_RETAINED_BATCH_ZIP_BYTES) {
+          lastBatchZipRef.current = { name, entries };
+          setLastBatchZipCount(entries.length);
+        } else {
+          lastBatchZipRef.current = null;
+          setLastBatchZipCount(0);
+        }
+      };
+
+      if (payload.kind === "convertImages") {
+        const { convertImageClientSide } = await loadWasmBridge();
+        let lastName = "";
+        let count = 0;
+        const batchEntries: ZipEntryInput[] = [];
+        const maxDim = convertStateRef.current.imageMaxDimension ?? 0;
+        for (let i = 0; i < payload.items.length; i += 1) {
+          if (webQueueCancelRef.current) throw new Error("Cancelled by user");
+          const item = payload.items[i];
+          const file = getFile(item.inputPath);
+          const unique = resolveUniqueFilename(item.outputStem || "image", payload.ext, taken);
+          const res = await convertImageClientSide(
+            file,
+            {
+              targetExt: payload.ext as Parameters<typeof convertImageClientSide>[1]["targetExt"],
+              quality: payload.quality as Parameters<typeof convertImageClientSide>[1]["quality"],
+              maxDimension: maxDim,
+              keepMetadata: payload.keepMetadata,
+              outputStem: unique.finalStem,
+            },
+            (lvl, txt) => appendLog(lvl, txt),
+            (p) =>
+              onProgress(
+                Math.round(((i + p / 100) / Math.max(1, payload.items.length)) * 100),
+                `Converting ${unique.fileName}`,
+              ),
+          );
+          batchEntries.push({ fileName: unique.fileName, blob: res.blob });
+          triggerBrowserDownload(res.blob, unique.fileName);
+          lastName = unique.fileName;
+          count += 1;
+        }
+        retainBatchZip("purecut-converted-images.zip", batchEntries);
+        return { outputPath: lastName, outputCount: count };
+      }
+
+      if (payload.kind === "convertMedia") {
+        const { convertMediaWasm } = await loadWasmBridge();
+        let lastName = "";
+        let count = 0;
+        const batchEntries: ZipEntryInput[] = [];
+        for (let i = 0; i < payload.items.length; i += 1) {
+          if (webQueueCancelRef.current) throw new Error("Cancelled by user");
+          const item = payload.items[i];
+          const file = getFile(item.inputPath);
+          const unique = resolveUniqueFilename(item.outputStem || "output", payload.ext, taken);
+          const res = await convertMediaWasm(
+            file,
+            {
+              ext: payload.ext as OutputFormat,
+              reencode: payload.reencode,
+              outputStem: unique.finalStem,
+            },
+            (lvl, txt) => appendLog(lvl, txt),
+            (p) =>
+              onProgress(
+                Math.round(((i + p / 100) / Math.max(1, payload.items.length)) * 100),
+                `Converting ${unique.fileName}`,
+              ),
+          );
+          batchEntries.push({ fileName: unique.fileName, blob: res.blob });
+          triggerBrowserDownload(res.blob, unique.fileName);
+          lastName = unique.fileName;
+          count += 1;
+        }
+        retainBatchZip("purecut-converted-media.zip", batchEntries);
+        return { outputPath: lastName, outputCount: count };
+      }
+
+      if (payload.kind === "trimSegments") {
+        const { trimSegmentsWasm } = await loadWasmBridge();
+        const file = getFile(payload.originalPath);
+        const results = await trimSegmentsWasm(
+          file,
+          {
+            segments: payload.segments,
+            merge: payload.merge,
+            ext: payload.ext as VideoFormat,
+            exact: payload.exact,
+            outputStem: payload.outputStem || "trimmed",
+          },
+          (lvl, txt) => appendLog(lvl, txt),
+          (p, lbl) => onProgress(p, lbl),
+        );
+        const batchEntries: ZipEntryInput[] = [];
+        for (const res of results) {
+          const base = res.fileName.replace(/\.[^.]+$/, "");
+          const unique = resolveUniqueFilename(base, payload.ext, taken);
+          batchEntries.push({ fileName: unique.fileName, blob: res.blob });
+          triggerBrowserDownload(res.blob, unique.fileName);
+        }
+        retainBatchZip(`${payload.outputStem || "trimmed"}-parts.zip`, batchEntries);
+        return {
+          outputPath: batchEntries[batchEntries.length - 1]?.fileName ?? `${payload.outputStem}.${payload.ext}`,
+          outputCount: results.length,
+        };
+      }
+
+      if (payload.kind === "join") {
+        const { joinClipsWasm } = await loadWasmBridge();
+        const files = payload.inputPaths.map(getFile);
+        const res = await joinClipsWasm(
+          files,
+          {
+            ext: payload.ext as VideoFormat,
+            allowReencode: payload.allowReencode,
+            outputStem: payload.outputStem || "joined",
+          },
+          (lvl, txt) => appendLog(lvl, txt),
+          (p, lbl) => onProgress(p, lbl),
+        );
+        triggerBrowserDownload(res.blob, res.fileName);
+        return { outputPath: res.fileName, outputCount: 1 };
+      }
+
+      if (payload.kind === "compress") {
+        const { compressVideoWasm } = await loadWasmBridge();
+        const file = getFile(payload.inputPath);
+        const res = await compressVideoWasm(
+          file,
+          {
+            preset: payload.preset as Parameters<typeof compressVideoWasm>[1]["preset"],
+            targetSizeMb: payload.targetSizeMb,
+            maxHeight: payload.maxHeight,
+            allowUpscale: payload.allowUpscale,
+            ext: payload.ext as "mp4" | "mkv",
+            outputStem: payload.outputStem || "compressed",
+          },
+          (lvl, txt) => appendLog(lvl, txt),
+          (p, lbl) => onProgress(p, lbl),
+        );
+        triggerBrowserDownload(res.blob, res.fileName);
+        return { outputPath: res.fileName, outputCount: 1 };
+      }
+
+      if (payload.kind === "gif") {
+        const { exportGifWasm } = await loadWasmBridge();
+        const file = getFile(payload.inputPath);
+        const res = await exportGifWasm(
+          file,
+          {
+            start: payload.start,
+            end: payload.end,
+            fps: payload.fps,
+            width: payload.width,
+            outputStem: payload.outputStem || "clip",
+          },
+          (lvl, txt) => appendLog(lvl, txt),
+          (p, lbl) => onProgress(p, lbl),
+        );
+        triggerBrowserDownload(res.blob, res.fileName);
+        return { outputPath: res.fileName, outputCount: 1 };
+      }
+
+      if (payload.kind === "audioTool") {
+        const { audioToolWasm } = await loadWasmBridge();
+        const file = getFile(payload.inputPath);
+        const res = await audioToolWasm(
+          file,
+          {
+            action: payload.action as Parameters<typeof audioToolWasm>[1]["action"],
+            extractFormat: payload.extractFormat as Parameters<typeof audioToolWasm>[1]["extractFormat"],
+            outputStem: payload.outputStem || "audio",
+          },
+          (lvl, txt) => appendLog(lvl, txt),
+          (p, lbl) => onProgress(p, lbl),
+        );
+        triggerBrowserDownload(res.blob, res.fileName);
+        return { outputPath: res.fileName, outputCount: 1 };
+      }
+
+      if (payload.kind === "transformVideo") {
+        const [{ probeBrowserFile }, { transformVideoWasm }] = await Promise.all([
+          loadWebMediaProbe(),
+          loadWasmBridge(),
+        ]);
+        const file = getFile(payload.inputPath);
+        const probed = await probeBrowserFile(file);
+        const vs = firstStream(probed.media, "video");
+        const rot = ([0, 90, 180, 270].includes(payload.rotation)
+          ? payload.rotation
+          : 0) as 0 | 90 | 180 | 270;
+        const res = await transformVideoWasm({
+          file,
+          srcWidth: vs?.width ?? 1920,
+          srcHeight: vs?.height ?? 1080,
+          rotation: rot,
+          flipH: payload.flipH,
+          flipV: payload.flipV,
+          cropX: payload.cropX,
+          cropY: payload.cropY,
+          cropW: payload.cropW,
+          cropH: payload.cropH,
+          ext: payload.ext === "mkv" ? "mkv" : "mp4",
+          outputStem: payload.outputStem || "transformed",
+          onLog: (lvl, txt) => appendLog(lvl, txt),
+          onProgress: (p, lbl) => onProgress(p, lbl),
+        });
+        triggerBrowserDownload(res.blob, res.fileName);
+        return { outputPath: res.fileName, outputCount: 1 };
+      }
+
+      throw new Error(
+        "This tool job requires PureCut Desktop or a re-attached local file in browser mode.",
+      );
+    },
+    [appendLog],
+  );
 
   const runSingleJobNow = useCallback(
     async (
@@ -2702,6 +3647,40 @@ export function App() {
     ) => {
       if (queueActionsDisabled) return;
       if (!inTauri) {
+        const allAttached =
+          input.sourcePaths.length > 0 &&
+          input.sourcePaths.every((p) => webFilesRef.current.has(p));
+        if (allAttached) {
+          webQueueCancelRef.current = false;
+          setJob({ state: "running", label: `${input.title}…`, progress: 0 });
+          try {
+            const res = await executeWebQueuePayload(input.payload, (pct, lbl) => {
+              setJob({
+                state: "running",
+                label: lbl || `${input.title}…`,
+                progress: pct,
+              });
+            });
+            setJob({
+              state: "success",
+              label: "Export complete",
+              progress: 100,
+              outputPath: res.outputPath,
+              outputCount: res.outputCount,
+            });
+            appendLog("success", `Downloaded ${res.outputCount} file(s): ${res.outputPath}`);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            setJob({
+              state: webQueueCancelRef.current ? "cancelled" : "error",
+              label: webQueueCancelRef.current ? "Cancelled" : "Failed",
+              progress: 0,
+              errorMessage: msg,
+            });
+            appendLog("error", msg);
+          }
+          return;
+        }
         if (mockPreview) {
           runMockExport(mockPreview.label, mockPreview.cmd, mockPreview.outputPath);
         }
@@ -2722,7 +3701,7 @@ export function App() {
         appendLog("error", msg);
       }
     },
-    [inTauri, queueActionsDisabled, appendLog],
+    [inTauri, queueActionsDisabled, executeWebQueuePayload, appendLog],
   );
 
   const enqueueQueueJob = useCallback(
@@ -2730,8 +3709,9 @@ export function App() {
       if (queueActionsDisabled) return;
       if (!inTauri) {
         const now = Date.now();
-        const mockRecord: QueuedJobRecord = {
-          id: `mock-job-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        const missing = input.sourcePaths.filter((p) => !webFilesRef.current.has(p));
+        const record: QueuedJobRecord = {
+          id: `web-job-${now}-${Math.random().toString(36).slice(2, 6)}`,
           createdAtMs: now,
           updatedAtMs: now,
           status: "pending",
@@ -2739,14 +3719,15 @@ export function App() {
           title: input.title,
           subtitle: input.subtitle,
           sourcePaths: input.sourcePaths,
-          missingSources: [],
+          missingSources: missing,
           payload: input.payload,
         };
         setQueueState((prev) => ({
           ...prev,
-          jobs: [...prev.jobs, mockRecord],
+          jobs: [...prev.jobs, record],
         }));
         setDrawerTab("queue");
+        setLogOpen(true);
         appendLog("info", `Queued: ${input.title} (${input.subtitle})`);
         return;
       }
@@ -2766,7 +3747,100 @@ export function App() {
   const handleStartQueue = useCallback(async () => {
     if (queueActionsDisabled || queueStartPending) return;
     if (!inTauri) {
-      appendLog("info", "[Preview] Start Queue runs pending jobs sequentially in the desktop app.");
+      const pendingList = webQueueJobsRef.current.filter((j) => j.status === "pending");
+      if (pendingList.length === 0) return;
+      webQueueCancelRef.current = false;
+      webPauseAfterCurrentRef.current = false;
+      setQueueStartPending(true);
+      setQueueState((prev) => ({
+        ...prev,
+        running: true,
+        pauseAfterCurrent: false,
+      }));
+      setQueueStartPending(false);
+
+      try {
+        for (const candidate of pendingList) {
+          if (webQueueCancelRef.current || webPauseAfterCurrentRef.current) break;
+          setQueueState((prev) => ({
+            ...prev,
+            running: true,
+            activeJobId: candidate.id,
+            jobs: prev.jobs.map((j) =>
+              j.id === candidate.id
+                ? { ...j, status: "running", startedAtMs: Date.now(), updatedAtMs: Date.now(), errorMessage: undefined }
+                : j,
+            ),
+          }));
+          setJob({ state: "running", label: `${candidate.title}…`, progress: 0 });
+          try {
+            const res = await executeWebQueuePayload(candidate.payload, (pct, lbl) => {
+              setJob({
+                state: "running",
+                label: lbl || `${candidate.title}…`,
+                progress: pct,
+              });
+            });
+            setQueueState((prev) => ({
+              ...prev,
+              jobs: prev.jobs.map((j) =>
+                j.id === candidate.id
+                  ? {
+                      ...j,
+                      status: "completed",
+                      finishedAtMs: Date.now(),
+                      updatedAtMs: Date.now(),
+                      outputPath: res.outputPath,
+                      outputCount: res.outputCount,
+                      missingSources: [],
+                      errorMessage: undefined,
+                    }
+                  : j,
+              ),
+            }));
+            setJob({
+              state: "success",
+              label: `${candidate.title} done`,
+              progress: 100,
+              outputPath: res.outputPath,
+              outputCount: res.outputCount,
+            });
+            appendLog("success", `Queue finished: ${candidate.title} → ${res.outputPath}`);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const cancelled = webQueueCancelRef.current;
+            setQueueState((prev) => ({
+              ...prev,
+              jobs: prev.jobs.map((j) =>
+                j.id === candidate.id
+                  ? {
+                      ...j,
+                      status: cancelled ? "cancelled" : "failed",
+                      finishedAtMs: Date.now(),
+                      updatedAtMs: Date.now(),
+                      errorMessage: msg,
+                    }
+                  : j,
+              ),
+            }));
+            setJob({
+              state: cancelled ? "cancelled" : "error",
+              label: cancelled ? "Cancelled" : "Queue item failed",
+              progress: 0,
+              errorMessage: msg,
+            });
+            appendLog(cancelled ? "warn" : "error", `${candidate.title}: ${msg}`);
+            if (cancelled) break;
+          }
+        }
+      } finally {
+        setQueueState((prev) => ({
+          ...prev,
+          running: false,
+          activeJobId: null,
+          pauseAfterCurrent: false,
+        }));
+      }
       return;
     }
     setQueueStartPending(true);
@@ -2778,10 +3852,16 @@ export function App() {
     } finally {
       setQueueStartPending(false);
     }
-  }, [inTauri, queueActionsDisabled, queueStartPending, appendLog]);
+  }, [inTauri, queueActionsDisabled, queueStartPending, executeWebQueuePayload, appendLog]);
 
   const handlePauseQueue = useCallback(async () => {
-    if (queueActionsDisabled || !inTauri) return;
+    if (queueActionsDisabled) return;
+    if (!inTauri) {
+      webPauseAfterCurrentRef.current = true;
+      setQueueState((prev) => ({ ...prev, pauseAfterCurrent: true }));
+      appendLog("info", "Queue will pause after the current export finishes.");
+      return;
+    }
     try {
       const next = await tauriPauseQueue();
       setQueueState(next);
@@ -2877,6 +3957,85 @@ export function App() {
       appendLog("error", `Could not clear finished jobs: ${String(err)}`);
     }
   }, [inTauri, queueActionsDisabled, appendLog]);
+
+  const handleDownloadBatchZip = useCallback(async () => {
+    const batch = lastBatchZipRef.current;
+    if (!batch || batch.entries.length < 2) return;
+    try {
+      const { downloadEntriesAsZip } = await loadWebMediaProbe();
+      const zipName = await downloadEntriesAsZip(batch.entries, batch.name);
+      appendLog("success", `Downloaded ZIP archive: ${zipName} (${batch.entries.length} files)`);
+    } catch (err) {
+      appendLog("error", `Could not build ZIP archive: ${String(err)}`);
+    }
+  }, [appendLog]);
+
+  const handleReattachQueueJob = useCallback(
+    async (id: string, missingPaths: string[]) => {
+      if (inTauri || queueActionsDisabled) return;
+      const { pickBrowserFiles } = await loadWebMediaProbe();
+      const picked = await pickBrowserFiles({ multiple: true });
+      if (picked.length === 0) return;
+
+      const byBaseLower = new Map<string, File>();
+      for (const file of picked) {
+        webFilesRef.current.set(file.name, file);
+        byBaseLower.set(file.name.toLowerCase(), file);
+        const memWarn = getBrowserMemoryWarning(file.size);
+        if (memWarn) appendLog("warn", `${file.name}: ${memWarn}`);
+      }
+
+      const matched = new Set<string>();
+      for (const missingPath of missingPaths) {
+        const baseName = (missingPath.split(/[\\/]/).pop() || missingPath).toLowerCase();
+        const exactFile = byBaseLower.get(missingPath.toLowerCase()) ?? byBaseLower.get(baseName);
+        if (exactFile) {
+          webFilesRef.current.set(missingPath, exactFile);
+          matched.add(missingPath);
+        }
+      }
+
+      if (matched.size === 0 && missingPaths.length === 1 && picked.length === 1) {
+        webFilesRef.current.set(missingPaths[0], picked[0]);
+        matched.add(missingPaths[0]);
+      }
+
+      if (matched.size === 0) {
+        appendLog(
+          "warn",
+          `No selected file matched missing source(s): ${missingPaths.map((p) => p.split(/[\\/]/).pop() || p).join(", ")}`,
+        );
+        return;
+      }
+
+      setQueueState((prev) => {
+        const nextJobs = prev.jobs.map((j) => {
+          if (j.id !== id) return j;
+          const remaining = j.missingSources.filter((p) => !matched.has(p));
+          return {
+            ...j,
+            status: j.status === "running" ? j.status : ("pending" as const),
+            missingSources: remaining,
+            updatedAtMs: Date.now(),
+          };
+        });
+        const nextMissingSessionPaths = Array.from(
+          new Set(nextJobs.flatMap((j) => j.missingSources)),
+        );
+        return {
+          ...prev,
+          jobs: nextJobs,
+          missingSessionPaths: nextMissingSessionPaths,
+        };
+      });
+
+      appendLog(
+        "success",
+        `Re-attached ${matched.size} missing file${matched.size === 1 ? "" : "s"} — job remains paused until you click Start Queue.`,
+      );
+    },
+    [inTauri, queueActionsDisabled, appendLog],
+  );
 
   const handleConfirmStopAndClose = useCallback(async () => {
     if (closeConfirmBusy) return;
@@ -2977,6 +4136,441 @@ export function App() {
     appendLog("success", `Renamed output to: ${newPath}`);
   };
 
+  const addImageUtilityFiles = useCallback(
+    async (files: File[], append = false) => {
+      const imageFiles = files.filter(
+        (f) => f.type.startsWith("image/") || /\.(png|jpe?g|webp|bmp|gif|avif|tiff?)$/i.test(f.name),
+      );
+      if (imageFiles.length === 0) {
+        appendLog("warn", "Please choose image files (PNG, JPG, WebP, BMP, etc.).");
+        return;
+      }
+      const { probeImageUtilityFile } = await loadImageUtilityEngine();
+      const probed: ImageUtilityItem[] = [];
+      for (const file of imageFiles) {
+        try {
+          probed.push(await probeImageUtilityFile(file));
+        } catch (err) {
+          appendLog("warn", `Could not read ${file.name}: ${String(err)}`);
+        }
+      }
+      if (probed.length === 0) return;
+
+      if (!append) {
+        const cleared = clearImageUtilityHistory(imgHistoryRef.current, []);
+        imgHistoryRef.current = cleared.stack;
+        revokeBlobUrls(cleared.evictedUrls);
+        setHistoryTick((t) => t + 1);
+      }
+
+      setImageUtilityState((prev) => {
+        if (!append) {
+          revokeBlobUrls(prev.items.map((i) => i.previewUrl));
+        }
+        const items = append ? [...prev.items, ...probed] : probed;
+        const first = probed[0];
+        const stem =
+          prev.subMode === "crop-resize"
+            ? prev.smartCrop.cropToolMode === "polygon"
+              ? `${first.stem}_polygon`
+              : prev.smartCrop.cropToolMode === "straighten"
+                ? `${first.stem}_straightened`
+                : `${first.stem}_edited`
+            : prev.subMode === "passport"
+              ? `${first.stem}_passport`
+              : prev.subMode === "sheet"
+                ? `${first.stem}_sheet`
+                : `${first.stem}_batch`;
+        return {
+          ...prev,
+          items,
+          focusedId: append && prev.focusedId ? prev.focusedId : first.id,
+          outputStem: append && prev.outputStem ? prev.outputStem : stem,
+          smartCrop:
+            append && prev.items.length > 0
+              ? prev.smartCrop
+              : {
+                  ...prev.smartCrop,
+                  straighten: {
+                    ...prev.smartCrop.straighten,
+                    initialized: false,
+                    autoDetected: false,
+                    previewMode: "corners",
+                  },
+                },
+          resize:
+            append && prev.items.length > 0
+              ? prev.resize
+              : {
+                  ...prev.resize,
+                  width: first.width,
+                  height: first.height,
+                  crop: { x: 0, y: 0, w: 1, h: 1 },
+                  outputOverride: false,
+                  aspect: "free",
+                  activePresetId: "orig",
+                  presetEdge: 0,
+                  autoDetected: false,
+                },
+        };
+      });
+      appendLog("info", `Loaded ${probed.length} image${probed.length === 1 ? "" : "s"} into Image Utility.`);
+    },
+    [appendLog],
+  );
+
+  const handleBrowseImageUtility = useCallback(
+    async (append = false) => {
+      const { pickBrowserFiles } = await loadWebMediaProbe();
+      const picked = await pickBrowserFiles({
+        accept: "image/*,.png,.jpg,.jpeg,.webp,.bmp,.avif,.tiff,.tif",
+        multiple: true,
+      });
+      if (picked.length > 0) {
+        await addImageUtilityFiles(picked, append);
+      }
+    },
+    [addImageUtilityFiles],
+  );
+
+  const handleExportImageUtility = useCallback(async () => {
+    const cur = imageUtilityStateRef.current;
+    const activeItem =
+      cur.items.find((i) => i.id === cur.focusedId) ?? cur.items[0] ?? null;
+    if (!activeItem) return;
+
+    let targetDir = "";
+    if (inTauri) {
+      targetDir = outputDir.trim();
+      if (!targetDir) {
+        const picked = await pickOutputFolderDialog();
+        if (!picked) {
+          appendLog("info", "Image Utility export cancelled (no output folder selected).");
+          return;
+        }
+        targetDir = picked;
+        setOutputDir(picked);
+      }
+    }
+
+    const engine = await loadImageUtilityEngine();
+    const ext = cur.outputFormat;
+    if (cur.subMode === "batch") {
+      setJob({
+        state: "running",
+        label: `Processing ${cur.items.length} image${cur.items.length === 1 ? "" : "s"}…`,
+        progress: 0,
+      });
+      const used = new Set<string>();
+      const entries: Array<{ fileName: string; blob: Blob }> = [];
+      let savedCount = 0;
+      let lastSavedPath = "";
+      for (let i = 0; i < cur.items.length; i++) {
+        const item = cur.items[i];
+        try {
+          const blob = await engine.renderBatchItemBlob(item, cur.batch.action, cur);
+          const baseStem = applyBatchPattern(cur.batch.pattern || "{name}_{n}", item.stem, i);
+          const resolved = resolveUniqueFilename(baseStem, ext, used);
+          const fileName = resolved.fileName;
+          used.add(fileName.toLowerCase());
+          let displayOutput = fileName;
+          if (inTauri) {
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            const savedPath = await tauriSaveImageBytes({
+              outputDir: targetDir,
+              outputStem: resolved.finalStem,
+              ext,
+              bytes,
+            });
+            lastSavedPath = savedPath;
+            savedCount += 1;
+            displayOutput = savedPath.split(/[\\/]/).pop() || fileName;
+          } else {
+            entries.push({ fileName, blob });
+          }
+          setImageUtilityState((prev) => ({
+            ...prev,
+            items: prev.items.map((it) =>
+              it.id === item.id ? { ...it, status: "done", outputName: displayOutput, error: undefined } : it,
+            ),
+          }));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setImageUtilityState((prev) => ({
+            ...prev,
+            items: prev.items.map((it) =>
+              it.id === item.id ? { ...it, status: "error", error: msg } : it,
+            ),
+          }));
+          appendLog("error", `Failed processing ${item.name}: ${msg}`);
+        }
+        setJob({
+          state: "running",
+          label: `Processed ${i + 1}/${cur.items.length}…`,
+          progress: Math.round(((i + 1) / cur.items.length) * 100),
+        });
+      }
+
+      if (inTauri) {
+        if (savedCount > 0) {
+          setJob({
+            state: "success",
+            label: `Exported ${savedCount} image${savedCount === 1 ? "" : "s"}`,
+            progress: 100,
+            outputPath: lastSavedPath,
+            outputCount: savedCount,
+          });
+          appendLog("success", `Saved ${savedCount} image${savedCount === 1 ? "" : "s"} to ${targetDir}`);
+        } else {
+          setJob({
+            state: "error",
+            label: "Batch failed",
+            progress: 0,
+            errorMessage: "No images could be processed.",
+          });
+        }
+        return;
+      }
+
+      if (entries.length === 1) {
+        triggerBrowserDownload(entries[0].blob, entries[0].fileName);
+        lastBatchZipRef.current = null;
+        setLastBatchZipCount(0);
+        setJob({
+          state: "success",
+          label: "Image exported",
+          progress: 100,
+          outputPath: entries[0].fileName,
+          outputCount: 1,
+        });
+        appendLog("success", `Exported ${entries[0].fileName}`);
+      } else if (entries.length >= 2) {
+        const zipName = `purecut_images_${Date.now()}.zip`;
+        const totalBytes = entries.reduce((sum, e) => sum + e.blob.size, 0);
+        if (totalBytes <= MAX_RETAINED_BATCH_ZIP_BYTES) {
+          lastBatchZipRef.current = { name: zipName, entries };
+          setLastBatchZipCount(entries.length);
+        } else {
+          lastBatchZipRef.current = null;
+          setLastBatchZipCount(0);
+        }
+        const { downloadEntriesAsZip } = await loadWebMediaProbe();
+        await downloadEntriesAsZip(entries, zipName);
+        setJob({
+          state: "success",
+          label: `Exported ${entries.length} images`,
+          progress: 100,
+          outputCount: entries.length,
+        });
+        appendLog("success", `Exported ${entries.length} images as ZIP.`);
+      } else {
+        setJob({
+          state: "error",
+          label: "Batch failed",
+          progress: 0,
+          errorMessage: "No images could be processed.",
+        });
+      }
+      return;
+    }
+
+    setJob({ state: "running", label: "Rendering image…", progress: 40 });
+    try {
+      let blob: Blob;
+      let outExt: string = ext;
+      if (cur.subMode === "crop-resize" && cur.smartCrop.cropToolMode === "polygon") {
+        outExt = ext === "webp" ? "webp" : "png";
+        blob = await engine.renderPolygonMaskBlob(
+          activeItem,
+          cur.smartCrop.polygon,
+          outExt as "png" | "webp",
+          cur.outputQuality,
+        );
+      } else if (cur.subMode === "crop-resize" && cur.smartCrop.cropToolMode === "straighten") {
+        blob = await engine.renderStraightenBlob(
+          activeItem,
+          cur.smartCrop.straighten,
+          ext,
+          cur.outputQuality,
+        );
+      } else if (cur.subMode === "crop-resize") {
+        blob = await engine.renderResizeBlob(activeItem, cur.resize, ext, cur.outputQuality);
+      } else if (cur.subMode === "passport") {
+        blob = await engine.renderPassportBlob(activeItem, cur.passport, ext, cur.outputQuality);
+      } else {
+        blob = await engine.renderPrintSheetBlob(
+          activeItem,
+          cur.passport,
+          cur.sheet,
+          ext,
+          cur.outputQuality,
+        );
+      }
+      const cleanStem = (cur.outputStem || `${activeItem.stem}_edited`).trim();
+      if (inTauri) {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const savedPath = await tauriSaveImageBytes({
+          outputDir: targetDir,
+          outputStem: cleanStem,
+          ext: outExt,
+          bytes,
+        });
+        setJob({
+          state: "success",
+          label: "Image saved",
+          progress: 100,
+          outputPath: savedPath,
+          outputCount: 1,
+        });
+        appendLog("success", `Saved ${savedPath}`);
+        return;
+      }
+      const fileName = `${cleanStem}.${outExt}`;
+      triggerBrowserDownload(blob, fileName);
+      setJob({
+        state: "success",
+        label: "Image saved",
+        progress: 100,
+        outputPath: fileName,
+        outputCount: 1,
+      });
+      appendLog("success", `Saved ${fileName}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setJob({ state: "error", label: "Export failed", progress: 0, errorMessage: msg });
+      appendLog("error", `Image Utility export failed: ${msg}`);
+    }
+  }, [appendLog, inTauri, outputDir]);
+
+  // Universal Undo/Redo actions driven by activeTab
+  const canGlobalUndo = (() => {
+    void historyTick;
+    if (activeTab === "image-utility") return imgHistoryRef.current.past.length > 0;
+    if (activeTab === "trim") return trimHistoryRef.current.past.length > 0;
+    if (activeTab === "tools") return toolsHistoryRef.current.past.length > 0;
+    if (activeTab === "convert") return convertHistoryRef.current.past.length > 0;
+    if (activeTab === "join") return joinHistoryRef.current.past.length > 0;
+    return false;
+  })();
+
+  const canGlobalRedo = (() => {
+    void historyTick;
+    if (activeTab === "image-utility") return imgHistoryRef.current.future.length > 0;
+    if (activeTab === "trim") return trimHistoryRef.current.future.length > 0;
+    if (activeTab === "tools") return toolsHistoryRef.current.future.length > 0;
+    if (activeTab === "convert") return convertHistoryRef.current.future.length > 0;
+    if (activeTab === "join") return joinHistoryRef.current.future.length > 0;
+    return false;
+  })();
+
+  const handleGlobalUndo = useCallback(() => {
+    if (activeTab === "image-utility") {
+      const res = undoImageUtilityHistory(imgHistoryRef.current, imageUtilityStateRef.current);
+      if (res.value) {
+        imgHistoryRef.current = res.stack;
+        revokeBlobUrls(res.evictedUrls);
+        setImageUtilityState(res.value);
+        setHistoryTick((t) => t + 1);
+      }
+    } else if (activeTab === "trim") {
+      const res = undoHistory(trimHistoryRef.current, trimStateRef.current);
+      if (res.value) {
+        trimHistoryRef.current = res.stack;
+        setTrimState(res.value);
+        setHistoryTick((t) => t + 1);
+      }
+    } else if (activeTab === "tools") {
+      const res = undoHistory(toolsHistoryRef.current, toolsStateRef.current);
+      if (res.value) {
+        toolsHistoryRef.current = res.stack;
+        setToolsState(res.value);
+        setHistoryTick((t) => t + 1);
+      }
+    } else if (activeTab === "convert") {
+      const res = undoHistory(convertHistoryRef.current, convertStateRef.current);
+      if (res.value) {
+        convertHistoryRef.current = res.stack;
+        setConvertState(res.value);
+        setHistoryTick((t) => t + 1);
+      }
+    } else if (activeTab === "join") {
+      const res = undoHistory(joinHistoryRef.current, joinStateRef.current);
+      if (res.value) {
+        joinHistoryRef.current = res.stack;
+        setJoinState(res.value);
+        setHistoryTick((t) => t + 1);
+      }
+    }
+  }, [activeTab]);
+
+  const handleGlobalRedo = useCallback(() => {
+    if (activeTab === "image-utility") {
+      const res = redoImageUtilityHistory(imgHistoryRef.current, imageUtilityStateRef.current);
+      if (res.value) {
+        imgHistoryRef.current = res.stack;
+        revokeBlobUrls(res.evictedUrls);
+        setImageUtilityState(res.value);
+        setHistoryTick((t) => t + 1);
+      }
+    } else if (activeTab === "trim") {
+      const res = redoHistory(trimHistoryRef.current, trimStateRef.current);
+      if (res.value) {
+        trimHistoryRef.current = res.stack;
+        setTrimState(res.value);
+        setHistoryTick((t) => t + 1);
+      }
+    } else if (activeTab === "tools") {
+      const res = redoHistory(toolsHistoryRef.current, toolsStateRef.current);
+      if (res.value) {
+        toolsHistoryRef.current = res.stack;
+        setToolsState(res.value);
+        setHistoryTick((t) => t + 1);
+      }
+    } else if (activeTab === "convert") {
+      const res = redoHistory(convertHistoryRef.current, convertStateRef.current);
+      if (res.value) {
+        convertHistoryRef.current = res.stack;
+        setConvertState(res.value);
+        setHistoryTick((t) => t + 1);
+      }
+    } else if (activeTab === "join") {
+      const res = redoHistory(joinHistoryRef.current, joinStateRef.current);
+      if (res.value) {
+        joinHistoryRef.current = res.stack;
+        setJoinState(res.value);
+        setHistoryTick((t) => t + 1);
+      }
+    }
+  }, [activeTab]);
+
+  // Global Ctrl/Cmd+Z and Ctrl/Cmd+Y / Ctrl/Cmd+Shift+Z shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) {
+        e.preventDefault();
+        handleGlobalUndo();
+      } else if (key === "y" || (key === "z" && e.shiftKey)) {
+        e.preventDefault();
+        handleGlobalRedo();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleGlobalUndo, handleGlobalRedo]);
+
   const exportConfig: {
     title: string;
     summary: string;
@@ -2987,6 +4581,55 @@ export function App() {
     onExport: () => void;
     onQueueAdd?: () => void;
   } = (() => {
+    if (activeTab === "image-utility") {
+      const items = imageUtilityState.items;
+      const activeItem =
+        items.find((i) => i.id === imageUtilityState.focusedId) ?? items[0] ?? null;
+      const isBatch = imageUtilityState.subMode === "batch";
+      const isPolygon =
+        imageUtilityState.subMode === "crop-resize" &&
+        imageUtilityState.smartCrop.cropToolMode === "polygon";
+      const isStraighten =
+        imageUtilityState.subMode === "crop-resize" &&
+        imageUtilityState.smartCrop.cropToolMode === "straighten";
+      const polygonOpen = isPolygon && !imageUtilityState.smartCrop.polygon.closed;
+      const straightenInvalid =
+        isStraighten && !isConvexQuad(imageUtilityState.smartCrop.straighten.corners);
+      const label = isPolygon
+        ? "Export Polygon Cutout"
+        : isStraighten
+          ? "Export Straightened"
+          : imageUtilityState.subMode === "crop-resize"
+          ? "Export Image"
+          : imageUtilityState.subMode === "passport"
+            ? "Export Passport Photo"
+            : imageUtilityState.subMode === "sheet"
+              ? "Export Print Sheet"
+              : items.length > 1
+                ? inTauri
+                  ? `Export ${items.length} Images`
+                  : `Export ${items.length} Images (.zip)`
+                : "Export Batch Image";
+      return {
+        title: "Image Utility",
+        summary: activeItem
+          ? isBatch
+            ? `${items.length} image${items.length === 1 ? "" : "s"} · ${imageUtilityState.outputFormat.toUpperCase()}`
+            : `${activeItem.name} · ${imageUtilityState.outputFormat.toUpperCase()}`
+          : "Crop & Resize · Passport · Sheet · Batch",
+        label,
+        icon: <Images className="w-4 h-4" />,
+        disabled: !activeItem || polygonOpen || straightenInvalid || job.state === "running",
+        disabledReason: !activeItem
+          ? "Load image(s) in Image Utility first"
+          : polygonOpen
+            ? "Close the polygon by clicking the blue start point first"
+            : straightenInvalid
+              ? "Adjust the 4 corners so they form a valid rectangle"
+              : undefined,
+        onExport: () => void handleExportImageUtility(),
+      };
+    }
     if (activeTab === "metadata") {
       return {
         title: "Metadata Remover",
@@ -3312,7 +4955,7 @@ export function App() {
       const ext = getToolsOutputExt(toolsState);
       if (!video) {
         return {
-          title: "Tools Inspector",
+          title: "Video Utility",
           summary: "No file loaded",
           label: queueRunning ? "Add to Queue" : "Export",
           icon: <Wrench className="w-4 h-4" />,
@@ -3330,7 +4973,11 @@ export function App() {
           ? getReencodeUnsupportedReason(compressFormat, settings.encoders)
           : null;
       const toolError =
-        (subMode === "compress" || subMode === "gif" || subMode === "cover") && !hasVideo
+        (subMode === "compress" ||
+          subMode === "gif" ||
+          subMode === "cover" ||
+          subMode === "transform") &&
+        !hasVideo
           ? "Selected file has no video stream"
           : subMode === "gif" && gifEnd <= gifStart
             ? "GIF end time must be after start time"
@@ -3356,7 +5003,9 @@ export function App() {
               : "Remove Audio"
             : subMode === "cover"
               ? "Add Thumbnail"
-              : "Compress Video";
+              : subMode === "transform"
+                ? "Export Transformed"
+                : "Compress Video";
 
       const buildToolsJobInput = (): NewQueueJobInput => {
         if (subMode === "compress") {
@@ -3369,6 +5018,24 @@ export function App() {
             allowUpscale,
             ext: compressFormat,
             outputStem: outputStem || `${video.stem}_compressed`,
+            outputDir,
+          });
+        }
+        if (subMode === "transform") {
+          const tf = toolsState.transform ?? DEFAULT_TRANSFORM_CONFIG;
+          return buildNewQueueJobInput({
+            kind: "transformVideo",
+            inputPath: video.path,
+            rotation: tf.rotation,
+            flipH: tf.flipH,
+            flipV: tf.flipV,
+            cropX: tf.crop.x,
+            cropY: tf.crop.y,
+            cropW: tf.crop.w,
+            cropH: tf.crop.h,
+            ext: tf.format,
+            hwAccelMode: settings.hwAccelMode ?? "auto",
+            outputStem: outputStem || `${video.stem}_cropped`,
             outputDir,
           });
         }
@@ -3406,7 +5073,7 @@ export function App() {
       };
 
       return {
-        title: "Tools Inspector",
+        title: "Video Utility",
         summary: `${actionLabel} · ${ext.toUpperCase()}`,
         label: queueRunning ? "Add to Queue" : actionLabel,
         icon: <Wrench className="w-4 h-4" />,
@@ -3522,9 +5189,13 @@ export function App() {
           ? `${convertState.items.length} file${convertState.items.length === 1 ? "" : "s"} queued`
           : activeTab === "tools"
             ? toolsState.video?.fileName ?? "Compress, GIF & Audio"
-            : activeTab === "metadata"
-              ? "Light / Deep clean, batch"
-              : `${joinState.clips.length} clip${joinState.clips.length === 1 ? "" : "s"} in order`;
+            : activeTab === "image-utility"
+              ? imageUtilityState.items.length > 0
+                ? `${imageUtilityState.items.length} image${imageUtilityState.items.length === 1 ? "" : "s"} loaded`
+                : "Crop · Passport · Sheet"
+              : activeTab === "metadata"
+                ? "Light / Deep clean, batch"
+                : `${joinState.clips.length} clip${joinState.clips.length === 1 ? "" : "s"} in order`;
 
   return (
     <div
@@ -3539,15 +5210,22 @@ export function App() {
       }}
       onDrop={(e) => {
         if (inTauri) return;
+        if (activeTab === "metadata") return;
         e.preventDefault();
         setDraggingOver(false);
         if (!ffmpegReady) return;
-        const names = Array.from(e.dataTransfer.files).map((f) => f.name);
-        if (names.length > 0) {
-          appendLog(
-            "info",
-            `[Preview] Dropped onto ${activeTab}: ${names.join(", ")}`,
-          );
+        const dropped = Array.from(e.dataTransfer.files);
+        if (dropped.length === 0) return;
+        if (activeTab === "trim") {
+          void loadTrimBrowserFile(dropped[0]);
+        } else if (activeTab === "join") {
+          void addJoinBrowserFiles(dropped);
+        } else if (activeTab === "tools") {
+          void loadToolsBrowserFile(dropped[0]);
+        } else if (activeTab === "image-utility") {
+          void addImageUtilityFiles(dropped, true);
+        } else {
+          void addConvertBrowserFiles(dropped);
         }
       }}
       className="relative h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-window)] text-[var(--text-primary)] rounded-none"
@@ -3581,6 +5259,10 @@ export function App() {
         onUpdateAction={DIST_CHANNEL === "github" ? () => void handleUpdateAction() : undefined}
         storeLicense={DIST_CHANNEL === "msstore" ? storeLicense : undefined}
         onPurchaseStore={DIST_CHANNEL === "msstore" ? () => void handlePurchaseStore() : undefined}
+        canUndo={canGlobalUndo}
+        canRedo={canGlobalRedo}
+        onUndo={handleGlobalUndo}
+        onRedo={handleGlobalRedo}
       />
 
       {/* 3-Pane Body */}
@@ -3604,6 +5286,7 @@ export function App() {
             joinCount={joinState.clips.length}
             hasTrimVideo={Boolean(trimState.video)}
             hasToolsVideo={Boolean(toolsState.video)}
+            imageUtilityCount={imageUtilityState.items.length}
             collapsed={sidebarCollapsed}
             setupActive={startupLoading || !ffmpegReady}
           />
@@ -3650,26 +5333,34 @@ export function App() {
                   </div>
                 </div>
               ) : !ffmpegReady ? (
-                <SetupScreen
-                  installState={installState}
-                  onInstall={() => void startFfmpegInstall()}
-                  onCancelInstall={cancelFfmpegInstall}
-                  onRetryInstall={() => void startFfmpegInstall()}
-                  onChooseManual={() => void handleChooseManualFfmpeg()}
-                  onSimulateError={simulateInstallError}
-                  onSimulateAlreadyInstalled={() => {
-                    setInstallState(IDLE_INSTALL);
-                    setSettings(DEFAULT_SETTINGS);
-                  }}
-                />
+                <Suspense fallback={<ViewFallback />}>
+                  <SetupScreen
+                    installState={installState}
+                    onInstall={() => void startFfmpegInstall()}
+                    onCancelInstall={cancelFfmpegInstall}
+                    onRetryInstall={() => void startFfmpegInstall()}
+                    onChooseManual={() => void handleChooseManualFfmpeg()}
+                    onSimulateError={simulateInstallError}
+                    onSimulateAlreadyInstalled={() => {
+                      setInstallState(IDLE_INSTALL);
+                      setSettings(DEFAULT_SETTINGS);
+                    }}
+                  />
+                </Suspense>
               ) : (
-                <>
+                <Suspense fallback={<ViewFallback />}>
                   {activeTab === "trim" && (
                     <TrimView
                       state={trimState}
-                      onChange={(patch) =>
-                        setTrimState((prev) => ({ ...prev, ...patch }))
-                      }
+                      onChange={(patch) => {
+                        const prev = trimStateRef.current;
+                        const keys = Object.keys(patch);
+                        if (!(keys.length === 1 && keys[0] === "currentTime")) {
+                          trimHistoryRef.current = pushHistory(trimHistoryRef.current, prev, 60);
+                          setHistoryTick((t) => t + 1);
+                        }
+                        setTrimState((cur) => ({ ...cur, ...patch }));
+                      }}
                       onBrowseVideo={() => void handleBrowseTrimVideo()}
                       onClearVideo={() => {
                         pendingTrimRestoreRef.current = null;
@@ -3686,7 +5377,9 @@ export function App() {
                         });
                         setTrimTimeError(null);
                       }}
-                      onSaveFrame={(ts) => void handleSaveTrimFrame(ts)}
+                      onSaveFrame={(ts, opts) => void handleSaveTrimFrame(ts, opts)}
+                      onCopyFrame={(ts) => handleCopyTrimFrame(ts)}
+                      onSaveBurst={(opts) => void handleSaveTrimBurst(opts)}
                       onRequestProxyFallback={() => void handleTrimProxyFallback()}
                       showLosslessCut={Boolean(settings.losslessCutPath)}
                       onOpenLosslessCut={() => void handleOpenLosslessCut()}
@@ -3705,9 +5398,15 @@ export function App() {
                   {activeTab === "convert" && (
                     <ConvertView
                       state={convertState}
-                      onChange={(patch) =>
-                        setConvertState((prev) => ({ ...prev, ...patch }))
-                      }
+                      onChange={(patch) => {
+                        convertHistoryRef.current = pushHistory(
+                          convertHistoryRef.current,
+                          convertStateRef.current,
+                          60,
+                        );
+                        setHistoryTick((t) => t + 1);
+                        setConvertState((cur) => ({ ...cur, ...patch }));
+                      }}
                       onAddMockFiles={() => void handleBrowseConvertFiles()}
                       onFocusItem={(id) =>
                         setConvertState((prev) => ({ ...prev, focusedId: id }))
@@ -3787,26 +5486,44 @@ export function App() {
                           outputStem: `${nextClips[0].stem}_joined`,
                         }));
                       }}
-                      onReorderClips={(from, to) =>
+                      onReorderClips={(from, to) => {
+                        joinHistoryRef.current = pushHistory(
+                          joinHistoryRef.current,
+                          joinStateRef.current,
+                          60,
+                        );
+                        setHistoryTick((t) => t + 1);
                         setJoinState((prev) => {
                           const next = [...prev.clips];
                           const [moved] = next.splice(from, 1);
                           next.splice(to, 0, moved);
                           return { ...prev, clips: next };
-                        })
-                      }
-                      onRemoveClip={(id) =>
+                        });
+                      }}
+                      onRemoveClip={(id) => {
+                        joinHistoryRef.current = pushHistory(
+                          joinHistoryRef.current,
+                          joinStateRef.current,
+                          60,
+                        );
+                        setHistoryTick((t) => t + 1);
                         setJoinState((prev) => ({
                           ...prev,
                           clips: prev.clips.filter((c) => c.id !== id),
-                        }))
-                      }
+                        }));
+                      }}
                       onRetryMissingClip={(id, inputPath) =>
                         void handleRetryMissingJoinClip(id, inputPath)
                       }
-                      onClear={() =>
-                        setJoinState((prev) => ({ ...prev, clips: [] }))
-                      }
+                      onClear={() => {
+                        joinHistoryRef.current = pushHistory(
+                          joinHistoryRef.current,
+                          joinStateRef.current,
+                          60,
+                        );
+                        setHistoryTick((t) => t + 1);
+                        setJoinState((prev) => ({ ...prev, clips: [] }));
+                      }}
                       recentFiles={recentFiles}
                       onOpenRecent={handleOpenRecent}
                       busy={editingLocked}
@@ -3816,24 +5533,32 @@ export function App() {
                   {activeTab === "tools" && (
                     <ToolsView
                       state={toolsState}
+                      previewUrl={toolsPreviewUrl}
+                      ffmpegPath={inTauri ? settings.ffmpegPath : null}
                       onChange={(patch) => {
-                        setToolsState((prev) => {
-                          const next = { ...prev, ...patch };
-                          if (
-                            patch.compressFormat &&
-                            patch.compressFormat !== prev.compressFormat
-                          ) {
-                            persistSettings(settings, inspectorOpen, {
-                              lastToolsFormat: patch.compressFormat,
-                            });
-                          }
-                          return next;
-                        });
+                        const prev = toolsStateRef.current;
+                        toolsHistoryRef.current = pushHistory(toolsHistoryRef.current, prev, 60);
+                        setHistoryTick((t) => t + 1);
+                        if (
+                          patch.compressFormat &&
+                          patch.compressFormat !== prev.compressFormat
+                        ) {
+                          persistSettings(settings, inspectorOpen, {
+                            lastToolsFormat: patch.compressFormat,
+                          });
+                        }
+                        setToolsState((cur) => ({ ...cur, ...patch }));
                       }}
                       onBrowseVideo={() => void handleBrowseToolsVideo()}
                       onPickCoverImage={() => void handlePickCoverImage("tools")}
                       onClearVideo={() => {
                         setMissingToolsPath(null);
+                        setToolsPreviewUrl((prev) => {
+                          if (prev && prev.startsWith("blob:")) {
+                            URL.revokeObjectURL(prev);
+                          }
+                          return null;
+                        });
                         setToolsState({
                           ...EMPTY_TOOLS_STATE,
                           compressFormat: toolsState.compressFormat,
@@ -3850,6 +5575,63 @@ export function App() {
                     />
                   )}
 
+                  {activeTab === "image-utility" && (
+                    <ImageUtilityView
+                      state={imageUtilityState}
+                      onChange={(patch) => {
+                        const prev = imageUtilityStateRef.current;
+                        const h = pushImageUtilityHistory(imgHistoryRef.current, prev, prev.items, {
+                          includeItems: false,
+                          maxDepth: 40,
+                        });
+                        imgHistoryRef.current = h.stack;
+                        revokeBlobUrls(h.evictedUrls);
+                        setHistoryTick((t) => t + 1);
+                        setImageUtilityState((cur) => ({ ...cur, ...patch }));
+                      }}
+                      onBrowseImages={(append) => void handleBrowseImageUtility(append)}
+                      onRemoveItem={(id) => {
+                        const prev = imageUtilityStateRef.current;
+                        const nextItems = prev.items.filter((i) => i.id !== id);
+                        const h = pushImageUtilityHistory(imgHistoryRef.current, prev, nextItems, {
+                          includeItems: true,
+                          maxDepth: 40,
+                          maxItemSnapshots: 2,
+                        });
+                        imgHistoryRef.current = h.stack;
+                        revokeBlobUrls(h.evictedUrls);
+                        setHistoryTick((t) => t + 1);
+                        setImageUtilityState((cur) => {
+                          const items = cur.items.filter((i) => i.id !== id);
+                          const focusedId =
+                            cur.focusedId === id ? items[0]?.id ?? null : cur.focusedId;
+                          return { ...cur, items, focusedId };
+                        });
+                      }}
+                      onClearAll={() => {
+                        lastBatchZipRef.current = null;
+                        setLastBatchZipCount(0);
+                        const prev = imageUtilityStateRef.current;
+                        const h = pushImageUtilityHistory(imgHistoryRef.current, prev, [], {
+                          includeItems: true,
+                          maxDepth: 40,
+                          maxItemSnapshots: 2,
+                        });
+                        imgHistoryRef.current = h.stack;
+                        revokeBlobUrls(h.evictedUrls);
+                        setHistoryTick((t) => t + 1);
+                        setImageUtilityState((cur) => ({
+                          ...EMPTY_IMAGE_UTILITY_STATE,
+                          subMode: cur.subMode,
+                          outputFormat: cur.outputFormat,
+                          outputQuality: cur.outputQuality,
+                        }));
+                      }}
+                      onApplyExport={() => void handleExportImageUtility()}
+                      busy={editingLocked || job.state === "running"}
+                    />
+                  )}
+
                   <div
                     className={
                       activeTab === "metadata"
@@ -3857,18 +5639,20 @@ export function App() {
                         : "hidden"
                     }
                   >
-                    <MetadataRemoverView
-                      isLiveTauri={inTauri}
-                      busy={editingLocked}
-                      ffmpegPath={settings.ffmpegPath}
-                      defaultOutputDir={outputDir}
-                      onBusyChange={setMetadataBusy}
-                      restoredConfig={metadataRestoredConfig}
-                      onPersistChange={setMetadataPersistState}
-                      queueBusy={queueRunning}
-                    />
+                    {metadataMounted && (
+                      <MetadataRemoverView
+                        isLiveTauri={inTauri}
+                        busy={editingLocked}
+                        ffmpegPath={settings.ffmpegPath}
+                        defaultOutputDir={outputDir}
+                        onBusyChange={setMetadataBusy}
+                        restoredConfig={metadataRestoredConfig}
+                        onPersistChange={setMetadataPersistState}
+                        queueBusy={queueRunning}
+                      />
+                    )}
                   </div>
-                </>
+                </Suspense>
               )}
             </main>
 
@@ -3883,9 +5667,11 @@ export function App() {
                 onClose={toggleInspector}
                 job={job}
                 onCancelJob={handleCancelJob}
-                onDismissJob={() =>
-                  setJob({ state: "idle", label: "Ready", progress: 0 })
-                }
+                onDismissJob={() => {
+                  lastBatchZipRef.current = null;
+                  setLastBatchZipCount(0);
+                  setJob({ state: "idle", label: "Ready", progress: 0 });
+                }}
                 onOpenRename={() => setRenameOpen(true)}
                 onShowInFolder={(p) => void handleShowInFolder(p)}
                 exportLabel={exportConfig.label}
@@ -3904,7 +5690,14 @@ export function App() {
                     ? "Queue actions unavailable"
                     : "Add to queue without starting"
                 }
+                onDownloadBatchZip={
+                  !inTauri && lastBatchZipCount >= 2
+                    ? () => void handleDownloadBatchZip()
+                    : undefined
+                }
+                batchZipCount={lastBatchZipCount}
               >
+                <Suspense fallback={<ViewFallback />}>
                 {activeTab === "trim" && (
                   <TrimInspector
                     state={trimState}
@@ -4049,6 +5842,17 @@ export function App() {
                     busy={editingLocked}
                   />
                 )}
+
+                {activeTab === "image-utility" && (
+                  <ImageUtilityInspector
+                    state={imageUtilityState}
+                    onChange={(patch) =>
+                      setImageUtilityState((prev) => ({ ...prev, ...patch }))
+                    }
+                    busy={editingLocked || job.state === "running"}
+                  />
+                )}
+                </Suspense>
               </InspectorPanel>
             )}
           </div>
@@ -4062,9 +5866,11 @@ export function App() {
               summary={exportConfig.summary}
               job={job}
               onCancelJob={handleCancelJob}
-              onDismissJob={() =>
-                setJob({ state: "idle", label: "Ready", progress: 0 })
-              }
+              onDismissJob={() => {
+                lastBatchZipRef.current = null;
+                setLastBatchZipCount(0);
+                setJob({ state: "idle", label: "Ready", progress: 0 });
+              }}
               onOpenRename={() => setRenameOpen(true)}
               onShowInFolder={(p) => void handleShowInFolder(p)}
               onOpenInspector={toggleInspector}
@@ -4084,6 +5890,12 @@ export function App() {
                   ? "Queue actions unavailable"
                   : "Add to queue without starting"
               }
+              onDownloadBatchZip={
+                !inTauri && lastBatchZipCount >= 2
+                  ? () => void handleDownloadBatchZip()
+                  : undefined
+              }
+              batchZipCount={lastBatchZipCount}
             />
           )}
 
@@ -4104,6 +5916,11 @@ export function App() {
             onRemoveJob={(id) => void handleRemoveQueueJob(id)}
             onClearFinished={() => void handleClearFinishedQueue()}
             onShowInFolder={(p) => void handleShowInFolder(p)}
+            onReattachQueueJob={
+              !inTauri
+                ? (id, missingPaths) => void handleReattachQueueJob(id, missingPaths)
+                : undefined
+            }
             queueActionsDisabled={queueActionsDisabled}
             activeJobProgress={job.state === "running" ? job.progress : undefined}
             activeJobEta={job.state === "running" ? job.etaText : undefined}
@@ -4177,7 +5994,9 @@ export function App() {
       />
 
       {/* Settings Sheet */}
-      <SettingsSheet
+      {settingsOpen && (
+        <Suspense fallback={null}>
+        <SettingsSheet
         open={settingsOpen}
         onClose={() => {
           setSettingsOpen(false);
@@ -4241,6 +6060,8 @@ export function App() {
           DIST_CHANNEL === "msstore" ? () => void handlePurchaseStore() : undefined
         }
       />
+        </Suspense>
+      )}
 
       {/* Floating circular Support PureCut button when sidebar is hidden */}
       {DIST_CHANNEL === "github" &&
@@ -4315,10 +6136,12 @@ export function App() {
                 : activeTab === "join"
                   ? "Drop two or more clips to add to Join"
                   : activeTab === "tools"
-                    ? "Drop a file to load into Tools"
-                    : activeTab === "metadata"
-                      ? "Drop files to add to Metadata Remover"
-                      : "Drop media files to add to Convert"}
+                    ? "Drop a file to load into Video Utility"
+                    : activeTab === "image-utility"
+                      ? "Drop image(s) to load into Image Utility"
+                      : activeTab === "metadata"
+                        ? "Drop files to add to Metadata Remover"
+                        : "Drop media files to add to Convert"}
             </span>
           </div>
         </div>

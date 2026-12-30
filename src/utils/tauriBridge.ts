@@ -36,6 +36,8 @@ export interface BackendPersistedSettings {
   autoCheckUpdates?: boolean;
   autoDownloadUpdates?: boolean;
   lastUpdateCheckMs?: number;
+  hwAccelMode?: "auto" | "nvenc" | "qsv" | "amf" | "cpu";
+  notifyOnQueueComplete?: boolean;
 }
 
 export interface StartupPayload {
@@ -339,6 +341,8 @@ export async function tauriSaveFrame(params: {
   timestamp: number;
   outputStem: string;
   outputDir: string;
+  format?: "png" | "jpg" | "webp";
+  quality?: "high" | "balanced" | "small";
 }): Promise<string> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<string>("save_frame_cmd", params);
@@ -416,6 +420,22 @@ export async function tauriStartAudioTool(params: {
   await invoke("start_audio_tool_cmd", params);
 }
 
+export async function tauriSaveImageBytes(params: {
+  outputDir: string;
+  outputStem: string;
+  ext: string;
+  bytes: Uint8Array;
+}): Promise<string> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string>("save_image_bytes_cmd", params.bytes, {
+    headers: {
+      "x-purecut-output-dir": encodeURIComponent(params.outputDir),
+      "x-purecut-output-stem": encodeURIComponent(params.outputStem),
+      "x-purecut-ext": encodeURIComponent(params.ext),
+    },
+  });
+}
+
 export async function pickImageFileDialog(): Promise<string | null> {
   const { open } = await import("@tauri-apps/plugin-dialog");
   const selected = await open({
@@ -440,6 +460,21 @@ export async function tauriExtractJoinThumbnails(
   return invoke<Record<string, string>>("extract_join_thumbnails_cmd", {
     ffmpegPath,
     items,
+  });
+}
+
+export async function tauriExtractPreviewFrame(
+  ffmpegPath: string,
+  mediaPath: string,
+  timestamp: number,
+  maxWidth = 960,
+): Promise<string> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string>("extract_preview_frame_cmd", {
+    ffmpegPath,
+    mediaPath,
+    timestamp,
+    maxWidth,
   });
 }
 

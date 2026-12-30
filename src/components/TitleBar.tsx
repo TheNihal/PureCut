@@ -6,6 +6,7 @@ import {
   Eraser,
   ExternalLink,
   FolderOpen,
+  Images,
   Loader2,
   Maximize2,
   Minus,
@@ -15,11 +16,13 @@ import {
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
+  Redo2,
   RotateCw,
   Scissors,
   Settings,
   Sun,
   Terminal,
+  Undo2,
   Wrench,
   X,
 } from "lucide-react";
@@ -52,13 +55,18 @@ interface TitleBarProps {
   onUpdateAction?: () => void;
   storeLicense?: StoreLicenseStatus | null;
   onPurchaseStore?: () => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
 }
 
 const TAB_TITLES: Record<NavTab, string> = {
   trim: "Trim Video",
   convert: "Convert & Remux",
   join: "Join Clips",
-  tools: "Quick Tools",
+  tools: "Video Utility",
+  "image-utility": "Image Utility",
   metadata: "Metadata Remover",
 };
 
@@ -90,6 +98,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onUpdateAction,
   storeLicense,
   onPurchaseStore,
+  canUndo = false,
+  canRedo = false,
+  onUndo,
+  onRedo,
 }) => {
   const handleWindowAction = async (action: "close" | "minimize" | "maximize") => {
     if (!isTauriRuntime()) return;
@@ -181,7 +193,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                     { id: "trim", label: "Trim", icon: Scissors },
                     { id: "convert", label: "Convert", icon: ArrowLeftRight },
                     { id: "join", label: "Join", icon: Combine },
-                    { id: "tools", label: "Tools", icon: Wrench },
+                    { id: "tools", label: "Video", icon: Wrench },
+                    { id: "image-utility", label: "Images", icon: Images },
                     { id: "metadata", label: "Metadata", icon: Eraser },
                   ] as const
                 ).map((item) => {
@@ -330,6 +343,31 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             <ExternalLink className="w-3.5 h-3.5" />
             <span className="hidden lg:inline">Open in LosslessCut</span>
           </button>
+        )}
+
+        {onUndo && onRedo && (
+          <div className="flex items-center p-0.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-hairline)]">
+            <button
+              type="button"
+              onClick={onUndo}
+              disabled={!canUndo}
+              aria-label="Undo"
+              title="Undo (Ctrl+Z)"
+              className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-35 disabled:hover:bg-transparent disabled:cursor-not-allowed ui-transition cursor-pointer"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onRedo}
+              disabled={!canRedo}
+              aria-label="Redo"
+              title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
+              className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-35 disabled:hover:bg-transparent disabled:cursor-not-allowed ui-transition cursor-pointer"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
         )}
 
         <button

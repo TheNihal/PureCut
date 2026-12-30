@@ -1,13 +1,28 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Coffee, ExternalLink, X } from "lucide-react";
 import {
+  Code2,
+  Coffee,
+  ExternalLink,
+  Heart,
+  Sparkles,
+  Store,
+  X,
+} from "lucide-react";
+import {
+  CRYPTO_WALLETS,
   DIST_CHANNEL,
   isNonEmptyUrl,
   SUPPORT_LINKS,
   SUPPORT_WIDGET_CONFIG,
 } from "../config/support";
-import { openExternalUrl } from "../utils/tauriBridge";
+import { isTauriRuntime, openExternalUrl } from "../utils/tauriBridge";
+
+if (import.meta.env.VITE_DIST_CHANNEL !== "msstore") {
+  void import("./supportWidget.css");
+}
+
+const DISMISS_SESSION_KEY = "purecut.supportWidgetDismissed";
 
 interface CrackerParticleSpec {
   left: string;
@@ -61,21 +76,19 @@ const FloatingSupportWidgetInner: React.FC<FloatingSupportWidgetProps> = ({
   compact = false,
 }) => {
   const [open, setOpen] = useState(false);
+  const [dismissed, setDismissed] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem(DISMISS_SESSION_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
   const [popupAnchor, setPopupAnchor] = useState<{ left: number; bottom: number }>({
     left: 12,
     bottom: 96,
   });
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const popupRef = useRef<HTMLDivElement | null>(null);
-
-  const iframeSrc = useMemo(() => {
-    if (!isNonEmptyUrl(SUPPORT_LINKS.supportKoriWidgetUrl)) {
-      return "";
-    }
-    const parentUrl =
-      typeof window !== "undefined" ? window.location.origin + window.location.pathname : "";
-    return `${SUPPORT_LINKS.supportKoriWidgetUrl}?parent=${encodeURIComponent(parentUrl)}`;
-  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -84,7 +97,7 @@ const FloatingSupportWidgetInner: React.FC<FloatingSupportWidgetProps> = ({
       if (!buttonRef.current) return;
       const rect = buttonRef.current.getBoundingClientRect();
       setPopupAnchor({
-        left: Math.max(12, rect.left),
+        left: Math.max(12, Math.min(rect.left, window.innerWidth - 332)),
         bottom: Math.max(16, window.innerHeight - rect.top + 8),
       });
     };
@@ -106,31 +119,42 @@ const FloatingSupportWidgetInner: React.FC<FloatingSupportWidgetProps> = ({
       if (e.key === "Escape") setOpen(false);
     };
 
-    const onMessage = (e: MessageEvent) => {
-      if (e.data === "close-sk-widget") {
-        setOpen(false);
-      }
-    };
-
     window.addEventListener("resize", updateAnchor);
     window.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("message", onMessage);
     return () => {
       window.removeEventListener("resize", updateAnchor);
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("message", onMessage);
     };
   }, [open]);
 
-  if (!iframeSrc) return null;
+  if (dismissed) return null;
+
+  const inTauri = isTauriRuntime();
+  const hasTip = isNonEmptyUrl(SUPPORT_LINKS.tipUrl);
+  const hasSponsors = isNonEmptyUrl(SUPPORT_LINKS.githubSponsors);
+  const hasStore = !inTauri && isNonEmptyUrl(SUPPORT_LINKS.msStoreWeb);
+  const hasRepo = !inTauri && isNonEmptyUrl(SUPPORT_LINKS.githubRepo);
+  const showCrypto = CRYPTO_WALLETS.length > 0;
+  if (!hasTip && !hasSponsors && !showCrypto) return null;
+
+  const handleDismiss = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setOpen(false);
+    setDismissed(true);
+    try {
+      sessionStorage.setItem(DISMISS_SESSION_KEY, "true");
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   const particles = compact ? COMPACT_CRACKER_PARTICLES : PILL_CRACKER_PARTICLES;
 
   const buttonEl = (
     <div
-      className={`support-cracker-host relative inline-flex ${
+      className={`support-cracker-host relative inline-flex items-center group ${
         compact ? "" : docked ? "w-full" : ""
       } ${!docked ? "pointer-events-auto" : ""}`}
     >
@@ -172,8 +196,8 @@ const FloatingSupportWidgetInner: React.FC<FloatingSupportWidgetProps> = ({
           compact
             ? "w-10 h-10 p-0"
             : docked
-              ? "w-full h-8 px-3.5 gap-2"
-              : "h-8 px-3.5 gap-2"
+              ? "w-full h-8 pl-3.5 pr-7 gap-2"
+              : "h-8 pl-3.5 pr-7 gap-2"
         }`}
         style={{
           backgroundColor: SUPPORT_WIDGET_CONFIG.color,
@@ -183,10 +207,24 @@ const FloatingSupportWidgetInner: React.FC<FloatingSupportWidgetProps> = ({
         <Coffee className="w-4 h-4 shrink-0 stroke-[2.2]" />
         {!compact && <span className="truncate">{SUPPORT_WIDGET_CONFIG.label}</span>}
       </button>
+
+      <button
+        type="button"
+        onClick={handleDismiss}
+        aria-label="Dismiss support button for this session"
+        title="Hide for this session"
+        className={`z-30 rounded-full flex items-center justify-center text-black/70 hover:text-black hover:bg-black/15 ui-transition cursor-pointer ${
+          compact
+            ? "absolute -top-1 -right-1 w-4 h-4 bg-[#FFDD00] border border-black/20 shadow-xs opacity-0 group-hover:opacity-100 focus:opacity-100"
+            : "absolute right-1.5 w-5 h-5"
+        }`}
+      >
+        <X className="w-3 h-3 stroke-[2.4]" />
+      </button>
     </div>
   );
 
-  const iframePortal =
+  const popoverPortal =
     open &&
     typeof document !== "undefined" &&
     createPortal(
@@ -198,41 +236,104 @@ const FloatingSupportWidgetInner: React.FC<FloatingSupportWidgetProps> = ({
           left: `${popupAnchor.left}px`,
           bottom: `${popupAnchor.bottom}px`,
         }}
-        className="fixed z-50 w-[350px] max-w-[calc(100vw-24px)] h-[min(550px,calc(100vh-140px))] rounded-2xl bg-white dark:bg-[#1e1f24] border border-black/15 dark:border-white/15 shadow-2xl overflow-hidden flex flex-col"
+        className="fixed z-50 w-[320px] max-w-[calc(100vw-24px)] rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-[var(--shadow-sheet)] overflow-hidden flex flex-col"
       >
-        <div className="h-8 px-2.5 shrink-0 flex items-center justify-between gap-2 border-b border-black/10 bg-[#FFDD00] text-black select-none">
-          <span className="flex items-center gap-1.5 text-[11.5px] font-bold truncate">
-            <Coffee className="w-3.5 h-3.5 shrink-0" />
+        <div className="h-9 px-3 shrink-0 flex items-center justify-between gap-2 border-b border-black/10 bg-[#FFDD00] text-black select-none">
+          <span className="flex items-center gap-1.5 text-[12px] font-bold truncate">
+            <Heart className="w-3.5 h-3.5 shrink-0 fill-black/15" />
             <span>{SUPPORT_WIDGET_CONFIG.label}</span>
           </span>
-          <div className="flex items-center gap-1 shrink-0">
-            {isNonEmptyUrl(SUPPORT_LINKS.tipUrl) && (
+          <button
+            type="button"
+            onClick={() => setOpen(false)}
+            aria-label="Close Support PureCut dialog"
+            title="Close"
+            className="w-6 h-6 rounded-md hover:bg-black/10 flex items-center justify-center ui-transition cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5 stroke-[2.2]" />
+          </button>
+        </div>
+
+        <div className="p-3.5 space-y-3">
+          <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+            {inTauri
+              ? "PureCut is free, local, and open-source with zero uploads and no ads. If it saves you time, you can support its development below."
+              : "PureCut Web runs 100% locally in your browser with zero uploads and no ads. If it saves you time, you can support its development below."}
+          </p>
+
+          <div className="space-y-1.5">
+            {hasTip && (
               <button
                 type="button"
                 onClick={() => void openExternalUrl(SUPPORT_LINKS.tipUrl)}
-                title="Open SupportKori in browser"
-                className="h-6 px-1.5 rounded-md text-[10.5px] font-semibold hover:bg-black/10 inline-flex items-center gap-1 ui-transition cursor-pointer"
+                className="w-full h-9 px-3 rounded-xl bg-[#FFDD00] hover:brightness-95 border border-black/15 text-[12.5px] font-bold text-black flex items-center justify-between ui-transition cursor-pointer"
               >
-                <span>Browser</span>
-                <ExternalLink className="w-3 h-3" />
+                <span className="flex items-center gap-2">
+                  <Coffee className="w-4 h-4 stroke-[2.2]" />
+                  SupportKori
+                </span>
+                <ExternalLink className="w-3.5 h-3.5 opacity-75" />
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              aria-label="Close Support PureCut widget"
-              title="Close"
-              className="w-6 h-6 rounded-md hover:bg-black/10 flex items-center justify-center ui-transition cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5 stroke-[2.2]" />
-            </button>
+
+            {hasSponsors && (
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(SUPPORT_LINKS.githubSponsors)}
+                className="w-full h-9 px-3 rounded-xl bg-[var(--bg-surface-elevated)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] text-[12.5px] font-medium text-[var(--text-primary)] flex items-center justify-between ui-transition cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <Heart className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  GitHub Sponsors
+                </span>
+                <ExternalLink className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+              </button>
+            )}
+
+            {showCrypto && (
+              <div className="w-full h-8 px-3 rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)] text-[11.5px] font-medium text-[var(--text-secondary)] flex items-center gap-2">
+                <Sparkles className="w-3.5 h-3.5" />
+                Crypto
+              </div>
+            )}
           </div>
+
+          {(hasStore || hasRepo) && (
+            <div className="pt-2.5 border-t border-[var(--border-hairline)] space-y-1.5">
+              <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                PureCut Desktop (Windows)
+              </div>
+              {hasStore && (
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl(SUPPORT_LINKS.msStoreWeb)}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[var(--bg-input)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] text-[11.5px] text-[var(--text-primary)] ui-transition cursor-pointer"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Store className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                    <span className="truncate">
+                      Microsoft Store · <span className="text-[var(--text-muted)]">7-day free trial · $3.99</span>
+                    </span>
+                  </span>
+                  <ExternalLink className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
+                </button>
+              )}
+              {hasRepo && (
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl(SUPPORT_LINKS.githubRepo)}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] ui-transition cursor-pointer"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Code2 className="w-3.5 h-3.5" />
+                    GitHub Free Open-Source
+                  </span>
+                  <ExternalLink className="w-3 h-3 text-[var(--text-muted)]" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
-        <iframe
-          src={iframeSrc}
-          title={SUPPORT_WIDGET_CONFIG.label}
-          className="w-full flex-1 border-0 bg-white"
-        />
       </div>,
       document.body,
     );
@@ -244,7 +345,7 @@ const FloatingSupportWidgetInner: React.FC<FloatingSupportWidgetProps> = ({
         className={compact ? "flex justify-center" : "w-full"}
       >
         {buttonEl}
-        {iframePortal}
+        {popoverPortal}
       </div>
     );
   }
@@ -255,7 +356,7 @@ const FloatingSupportWidgetInner: React.FC<FloatingSupportWidgetProps> = ({
       className="fixed left-3 bottom-3 z-40 pointer-events-none"
     >
       {buttonEl}
-      {iframePortal}
+      {popoverPortal}
     </div>
   );
 };

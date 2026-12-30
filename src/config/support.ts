@@ -15,9 +15,9 @@ export const SUPPORT_LINKS = {
   githubReleases: "https://github.com/TheNihal/PureCut/releases/latest",
   githubSponsors: IS_MSSTORE ? "" : "https://github.com/sponsors/TheNihal",
   tipUrl: IS_MSSTORE ? "" : "https://www.supportkori.com/d4rk",
-  supportKoriWidgetUrl: IS_MSSTORE
-    ? ""
-    : "https://supportkori.com/widget/d4rk",
+  supportKoriWidgetUrl: "",
+  msStoreWeb:
+    "https://apps.microsoft.com/store/detail/9NTMS5G47HLQ?cid=DevShareMCLPCS",
   msStoreReview: IS_MSSTORE
     ? "ms-windows-store://review/?ProductId=9NTMS5G47HLQ"
     : "",

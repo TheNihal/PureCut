@@ -31,12 +31,21 @@ import {
 } from "../utils/queueUi";
 import {
   dedupePaths,
+  inspectImageMetadataBytes,
   limitNoteFor,
   makeBatchItem,
-  MOCK_METADATA_ITEMS,
+  stripImageMetadataBytes,
   suggestMode,
   summarizeReport,
 } from "../utils/metadata";
+import { downloadEntriesAsZip } from "../utils/webMediaProbe";
+import {
+  cancelWasmJob,
+  cleanMediaMetadataWasm,
+  getBrowserMemoryWarning,
+  mimeTypeForExt,
+  triggerBrowserDownload,
+} from "../utils/wasmBridge";
 import {
   MetadataSetupPayload,
   pickExifToolExeDialog,
@@ -90,14 +99,13 @@ export const MetadataRemoverView: React.FC<Props> = ({
         preserveIcc: restoredConfig.preserveIcc,
       };
     }
-    return isLiveTauri
-      ? { ...EMPTY_METADATA_STATE, outputDir: defaultOutputDir }
-      : { ...EMPTY_METADATA_STATE, items: MOCK_METADATA_ITEMS };
+    return { ...EMPTY_METADATA_STATE, outputDir: isLiveTauri ? defaultOutputDir : "" };
   });
   const [setup, setSetup] = useState<MetadataSetupPayload | null>(null);
   const [limited, setLimited] = useState(false);
   const [running, setRunning] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const [zipping, setZipping] = useState(false);
 
   useEffect(() => {
     onBusyChange?.(running || installing);
@@ -113,6 +121,11 @@ export const MetadataRemoverView: React.FC<Props> = ({
   const itemsRef = useRef(state.items);
   itemsRef.current = state.items;
   const listRef = useRef<HTMLDivElement>(null);
+  const webFileInputRef = useRef<HTMLInputElement>(null);
+  const webReattachInputRef = useRef<HTMLInputElement>(null);
+  const webReattachTargetRef = useRef<string | null>(null);
+  const webFilesRef = useRef<Map<string, File>>(new Map());
+  const webOutputsRef = useRef<Map<string, { blob: Blob; fileName: string }>>(new Map());
   const lastEmittedPersistRef = useRef<string | null>(null);
   const lastAppliedRestoreRef = useRef<string | null>(null);
   const hydratingRestoreRef = useRef<boolean>(
@@ -124,6 +137,84 @@ export const MetadataRemoverView: React.FC<Props> = ({
   const ffmpegPathRef = useRef(ffmpegPath);
   ffmpegPathRef.current = ffmpegPath;
   const queueBusyHint = getMetadataQueueBusyHint(queueBusy);
+
+  const inspectWebFile = useCallback(async (file: File, ext: string, kind: MetadataBatchItem["kind"]) => {
+    if (kind === "image" && (ext === "jpg" || ext === "jpeg" || ext === "png" || ext === "webp")) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      return inspectImageMetadataBytes(bytes, ext);
+    }
+    if (kind === "video" || kind === "audio") {
+      return [
+        {
+          key: "ContainerTags",
+          group: "Media",
+          label: "Container metadata & tags",
+          value: `Will strip via ffmpeg.wasm (${file.type || ext.toUpperCase()})`,
+          sensitive: true,
+        },
+      ];
+    }
+    return [];
+  }, []);
+
+  const addWebFiles = useCallback(async (files: FileList | File[]) => {
+    if (runningRef.current) return;
+    const list = Array.from(files);
+    if (!list.length) return;
+    setMessage(null);
+    const fresh: MetadataBatchItem[] = [];
+    for (const file of list) {
+      const item = makeBatchItem(file.name, file.size);
+      webFilesRef.current.set(item.id, file);
+      const memWarn = getBrowserMemoryWarning(file.size);
+      const findings = await inspectWebFile(file, item.ext, item.kind);
+      fresh.push({
+        ...item,
+        status: "ready",
+        findings,
+        suggestedMode: suggestMode(item.kind, findings),
+        limitNote:
+          memWarn ??
+          (item.kind === "image" && ["jpg", "jpeg", "png", "webp"].includes(item.ext)
+            ? "Client-side lossless binary strip (EXIF/XMP/IPTC/comments). PureCut Desktop uses native ExifTool for deep hardware/makernote inspection."
+            : item.kind === "video" || item.kind === "audio"
+              ? "Strips container/stream tags via ffmpeg.wasm (stream copy, zero re-encode). Desktop uses native ExifTool + FFmpeg for multi-GB files."
+              : "PDF/Office/RAW deep stripping requires PureCut Desktop (native ExifTool)."),
+      });
+    }
+    setState((p) => ({
+      ...p,
+      items: [
+        ...p.items.filter((i) => !i.id.startsWith("mock-")),
+        ...fresh,
+      ],
+    }));
+    if (fresh[0]) setExpandedId(fresh[0].id);
+  }, [inspectWebFile]);
+
+  const handleWebReattach = useCallback(async (targetId: string, file: File) => {
+    const target = itemsRef.current.find((i) => i.id === targetId);
+    if (!target) return;
+    webFilesRef.current.set(targetId, file);
+    const findings = await inspectWebFile(file, target.ext, target.kind);
+    setState((p) => ({
+      ...p,
+      items: p.items.map((item) =>
+        item.id === targetId
+          ? {
+              ...item,
+              sizeBytes: file.size,
+              missing: false,
+              status: "ready",
+              error: undefined,
+              findings,
+              suggestedMode: suggestMode(item.kind, findings),
+            }
+          : item,
+      ),
+    }));
+    setExpandedId(targetId);
+  }, [inspectWebFile]);
 
   useEffect(() => {
     if (!restoredConfig) return;
@@ -140,6 +231,14 @@ export const MetadataRemoverView: React.FC<Props> = ({
     const placeholderItems = buildRestoredMetadataPlaceholderItems(
       restoredPaths,
       isLiveTauri,
+    ).map((item) =>
+      !isLiveTauri
+        ? {
+            ...item,
+            missing: !webFilesRef.current.has(item.id),
+            error: "Re-attach file to inspect/clean (browsers cannot keep file handles across refreshes).",
+          }
+        : item,
     );
 
     setState({
@@ -426,7 +525,7 @@ export const MetadataRemoverView: React.FC<Props> = ({
   const handleBrowseFiles = useCallback(async () => {
     if (runningRef.current || busy) return;
     if (!isLiveTauri) {
-      await addPaths([]);
+      webFileInputRef.current?.click();
       return;
     }
     try {
@@ -474,14 +573,116 @@ export const MetadataRemoverView: React.FC<Props> = ({
     }));
     try {
       if (!isLiveTauri) {
-        await new Promise((r) => setTimeout(r, 600));
-        setState((p) => ({
-          ...p,
-          items: p.items.map((i) => targets.some((t) => t.id === i.id)
-            ? { ...i, status: "done", removedCount: i.findings.length, remainingFindings: [], outputPath: `${i.path} (preview — no file created)`, limitNote: limitNoteFor(i.kind, i.ext) }
-            : i),
-        }));
-        setMessage("Preview only — no file was created. Use the desktop app to clean for real.");
+        let doneCount = 0;
+        for (let idx = 0; idx < targets.length; idx += 1) {
+          const item = targets[idx];
+          setProgress({ done: idx, total: targets.length, current: item.fileName });
+          const file = webFilesRef.current.get(item.id);
+          if (!file) {
+            setState((p) => ({
+              ...p,
+              items: p.items.map((x) =>
+                x.id === item.id
+                  ? {
+                      ...x,
+                      status: "failed",
+                      missing: true,
+                      error: "Re-attach this file in the browser to clean it (zero-upload privacy).",
+                    }
+                  : x,
+              ),
+            }));
+            continue;
+          }
+
+          const dot = item.fileName.lastIndexOf(".");
+          const stem = dot > 0 ? item.fileName.slice(0, dot) : item.fileName;
+          const outName = `${stem}_clean.${item.ext || "bin"}`;
+          const effectiveMode: MetadataCleanMode = smartPerFile ? item.suggestedMode : state.mode;
+
+          try {
+            if (item.kind === "image" && ["jpg", "jpeg", "png", "webp"].includes(item.ext)) {
+              const bytes = new Uint8Array(await file.arrayBuffer());
+              const res = stripImageMetadataBytes(bytes, item.ext, {
+                preserveIcc: state.preserveIcc,
+              });
+              const cleanCopy = new Uint8Array(res.cleaned.byteLength);
+              cleanCopy.set(res.cleaned);
+              const blob = new Blob([cleanCopy], { type: mimeTypeForExt(item.ext) });
+              webOutputsRef.current.set(item.id, { blob, fileName: outName });
+              doneCount += 1;
+              setState((p) => ({
+                ...p,
+                items: p.items.map((x) =>
+                  x.id === item.id
+                    ? {
+                        ...x,
+                        status: "done",
+                        removedCount: res.removedCount,
+                        remainingFindings: res.remaining,
+                        outputPath: outName,
+                        limitNote:
+                          "Cleaned losslessly in browser. PureCut Desktop uses native ExifTool for deep hardware/makernote inspection.",
+                      }
+                    : x,
+                ),
+              }));
+            } else if (item.kind === "video" || item.kind === "audio") {
+              const res = await cleanMediaMetadataWasm(file, effectiveMode);
+              webOutputsRef.current.set(item.id, { blob: res.blob, fileName: res.fileName });
+              doneCount += 1;
+              setState((p) => ({
+                ...p,
+                items: p.items.map((x) =>
+                  x.id === item.id
+                    ? {
+                        ...x,
+                        status: "done",
+                        removedCount: Math.max(1, item.findings.length),
+                        remainingFindings: [],
+                        outputPath: res.fileName,
+                        limitNote:
+                          effectiveMode === "deep"
+                            ? "Deep clean stripped container, stream, chapter & subtitle tags via ffmpeg.wasm (stream copy)."
+                            : "Light clean stripped container tags via ffmpeg.wasm (-map_metadata -1).",
+                      }
+                    : x,
+                ),
+              }));
+            } else {
+              setState((p) => ({
+                ...p,
+                items: p.items.map((x) =>
+                  x.id === item.id
+                    ? {
+                        ...x,
+                        status: "skipped",
+                        error:
+                          "PDF/Office/RAW deep cleaning requires PureCut Desktop (native ExifTool).",
+                      }
+                    : x,
+                ),
+              }));
+            }
+          } catch (err) {
+            setState((p) => ({
+              ...p,
+              items: p.items.map((x) =>
+                x.id === item.id
+                  ? {
+                      ...x,
+                      status: "failed",
+                      error: err instanceof Error ? err.message : String(err),
+                    }
+                  : x,
+              ),
+            }));
+          }
+        }
+        setProgress({ done: targets.length, total: targets.length, current: "Done" });
+        if (doneCount > 0) {
+          setMessage(`Cleaned ${doneCount} file${doneCount === 1 ? "" : "s"} locally — click Download on each row to save.`);
+        }
         return;
       }
       const groups: Array<{ mode: MetadataCleanMode; items: MetadataBatchItem[] }> = smartPerFile
@@ -549,7 +750,46 @@ export const MetadataRemoverView: React.FC<Props> = ({
   const needsSetup = isLiveTauri && setup && !setup.exiftool && !limited;
 
   return (
-    <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-4 space-y-4">
+    <div
+      className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-4 space-y-4"
+      onDragOver={(e) => {
+        if (!isLiveTauri) e.preventDefault();
+      }}
+      onDrop={(e) => {
+        if (!isLiveTauri && e.dataTransfer?.files?.length) {
+          e.preventDefault();
+          void addWebFiles(e.dataTransfer.files);
+        }
+      }}
+    >
+      <input
+        ref={webFileInputRef}
+        type="file"
+        multiple
+        accept="image/*,video/*,audio/*,.pdf,.docx,.xlsx,.pptx"
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            void addWebFiles(e.target.files);
+          }
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={webReattachInputRef}
+        type="file"
+        accept="image/*,video/*,audio/*,.pdf,.docx,.xlsx,.pptx"
+        className="hidden"
+        onChange={(e) => {
+          const targetId = webReattachTargetRef.current;
+          const file = e.target.files?.[0];
+          if (targetId && file) {
+            void handleWebReattach(targetId, file);
+          }
+          webReattachTargetRef.current = null;
+          e.target.value = "";
+        }}
+      />
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex items-start gap-2.5 min-w-0">
           <div className="w-9 h-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
@@ -558,8 +798,8 @@ export const MetadataRemoverView: React.FC<Props> = ({
           <div>
             <div className="text-[14px] font-semibold text-[var(--text-primary)]">Metadata Remover</div>
             <div className="text-[11.5px] text-[var(--text-secondary)]">
-              Local only, copies only — originals are never changed.
-              {!isLiveTauri && " Preview only — no file is created in the web version."}
+              100% client-side, copies only — originals are never changed.
+              {!isLiveTauri && " Strips JPG/PNG/WebP EXIF/XMP/IPTC chunks directly & video/audio via ffmpeg.wasm. Desktop uses native ExifTool for deep hardware/makernote inspection."}
               {setup?.exiftool && ` ExifTool ${setup.exiftool.version} (${setup.exiftool.source}).`}
               {limited && " Limited mode: video/audio via FFmpeg only."}
             </div>
@@ -576,7 +816,11 @@ export const MetadataRemoverView: React.FC<Props> = ({
           </button>
           {state.items.length > 0 && (
             <button type="button" className={btn} disabled={running}
-              onClick={() => setState((p) => ({ ...p, items: [] }))}>
+              onClick={() => {
+                webFilesRef.current.clear();
+                webOutputsRef.current.clear();
+                setState((p) => ({ ...p, items: [] }));
+              }}>
               <Trash2 className="w-3.5 h-3.5" /> Clear
             </button>
           )}
@@ -691,17 +935,42 @@ export const MetadataRemoverView: React.FC<Props> = ({
                   {item.status}
                 </span>
                 {item.missing && (
-                  <span className="px-1.5 py-0.5 rounded bg-[var(--warning-soft)] text-[var(--warning)] text-[10px] font-medium shrink-0">
-                    Missing
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!isLiveTauri) {
+                        webReattachTargetRef.current = item.id;
+                        webReattachInputRef.current?.click();
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded bg-[var(--warning-soft)] border border-[var(--warning)]/30 text-[var(--warning)] text-[10px] font-semibold shrink-0 cursor-pointer hover:brightness-110"
+                  >
+                    {isLiveTauri ? "Missing" : "Re-attach"}
+                  </button>
                 )}
                 {item.outputPath && isLiveTauri && (
                   <button type="button" className={btn} onClick={() => void tauriShowInFolder(item.outputPath!)}>
                     <FolderOpen className="w-3.5 h-3.5" /> Show
                   </button>
                 )}
+                {!isLiveTauri && item.status === "done" && webOutputsRef.current.has(item.id) && (
+                  <button
+                    type="button"
+                    className={btn}
+                    onClick={() => {
+                      const out = webOutputsRef.current.get(item.id);
+                      if (out) triggerBrowserDownload(out.blob, out.fileName);
+                    }}
+                  >
+                    <Download className="w-3.5 h-3.5 text-[var(--accent)]" /> Download
+                  </button>
+                )}
                 <button type="button" aria-label={`Remove ${item.fileName}`} className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer" disabled={running}
-                  onClick={() => setState((p) => ({ ...p, items: p.items.filter((i) => i.id !== item.id) }))}>
+                  onClick={() => {
+                    webFilesRef.current.delete(item.id);
+                    webOutputsRef.current.delete(item.id);
+                    setState((p) => ({ ...p, items: p.items.filter((i) => i.id !== item.id) }));
+                  }}>
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -841,16 +1110,24 @@ export const MetadataRemoverView: React.FC<Props> = ({
           onClick={() => void clean(false)}
           className="h-9 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-white text-[13px] font-semibold flex items-center gap-2 cursor-pointer ui-transition">
           {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Eraser className="w-4 h-4" />}
-          {isLiveTauri
-            ? pendingCount > 0
-              ? `Clean ${pendingCount} file${pendingCount === 1 ? "" : "s"} (copies)`
-              : state.items.length > 0
-                ? "All files cleaned"
-                : "Clean files (copies)"
-            : "Preview clean (no file created)"}
+          {pendingCount > 0
+            ? `Clean ${pendingCount} file${pendingCount === 1 ? "" : "s"} (copies)`
+            : state.items.length > 0
+              ? "All files cleaned"
+              : "Clean files (copies)"}
         </button>
-        {running && isLiveTauri && (
-          <button type="button" className={btn} onClick={() => void tauriMetadataCancel()}>
+        {running && (
+          <button
+            type="button"
+            className={btn}
+            onClick={() => {
+              if (isLiveTauri) {
+                void tauriMetadataCancel();
+              } else {
+                cancelWasmJob();
+              }
+            }}
+          >
             <Square className="w-3 h-3" /> Cancel
           </button>
         )}
@@ -865,6 +1142,38 @@ export const MetadataRemoverView: React.FC<Props> = ({
             {queueBusyHint}
           </span>
         )}
+        {!isLiveTauri &&
+          !running &&
+          state.items.filter((i) => i.status === "done" && webOutputsRef.current.has(i.id)).length >= 2 && (
+            <button
+              type="button"
+              className={btn}
+              disabled={zipping}
+              onClick={async () => {
+                const entries = state.items
+                  .filter((i) => i.status === "done")
+                  .map((i) => webOutputsRef.current.get(i.id))
+                  .filter((x): x is { blob: Blob; fileName: string } => Boolean(x));
+                if (entries.length < 2) return;
+                setZipping(true);
+                try {
+                  const zipName = await downloadEntriesAsZip(entries, "purecut-cleaned-metadata.zip");
+                  setMessage(`Bundled ${entries.length} cleaned files into ${zipName}.`);
+                } catch (err) {
+                  setMessage(`Could not create ZIP: ${err instanceof Error ? err.message : String(err)}`);
+                } finally {
+                  setZipping(false);
+                }
+              }}
+            >
+              {zipping ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5 text-[var(--accent)]" />
+              )}
+              Download All as ZIP
+            </button>
+          )}
         {summary.done > 0 && (
           <span className="text-[12px] text-[var(--text-secondary)]">
             Report: {summary.done} cleaned · {summary.removedTotal} fields removed · {summary.failed} failed · {summary.skipped} skipped

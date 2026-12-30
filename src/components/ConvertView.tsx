@@ -35,6 +35,7 @@ import {
   validateWindowsFilename,
 } from "../utils/media";
 import { CoverImageCard } from "./CoverImageCard";
+import { isTauriRuntime } from "../utils/tauriBridge";
 import { OutputNameBar } from "./OutputNameBar";
 import { RecentFilesStrip } from "./RecentFilesStrip";
 
@@ -660,6 +661,31 @@ export const ConvertInspector: React.FC<ConvertInspectorProps> = ({
               </div>
             )}
 
+            {/* Optional Max Dimension Resize */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <label className="font-medium text-[var(--text-secondary)]">
+                  Max dimension (resize)
+                </label>
+                <span className="text-[10px] text-[var(--text-muted)]">Longest edge</span>
+              </div>
+              <select
+                disabled={busy}
+                value={state.imageMaxDimension ?? 0}
+                onChange={(e) =>
+                  onChange({ imageMaxDimension: Number(e.target.value) || 0 })
+                }
+                className="w-full h-8 px-2.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer disabled:opacity-60"
+              >
+                <option value={0}>Original dimensions</option>
+                <option value={3840}>3840 px (4K)</option>
+                <option value={1920}>1920 px (Full HD)</option>
+                <option value={1280}>1280 px (HD)</option>
+                <option value={1024}>1024 px (Web)</option>
+                <option value={800}>800 px (Compact)</option>
+              </select>
+            </div>
+
             <div className="space-y-1 pt-0.5">
               <label className="flex items-center gap-2 text-[11.5px] text-[var(--text-primary)] cursor-pointer select-none">
                 <input
@@ -672,7 +698,12 @@ export const ConvertInspector: React.FC<ConvertInspectorProps> = ({
                 <span>Keep EXIF / camera metadata</span>
               </label>
               <p className="text-[10.5px] text-[var(--text-muted)] leading-snug">
-                Auto-orients rotated photos. Strips EXIF/GPS by default; transparent PNG/WebP fills white onto JPG/BMP.
+                {isTauriRuntime()
+                  ? "Auto-orients rotated photos. Strips EXIF/GPS by default;"
+                  : imageFormat === "jpg" || imageFormat === "png" || imageFormat === "webp"
+                    ? "Uses fast browser Canvas API for speed & low RAM."
+                    : `Uses ffmpeg.wasm fallback for ${imageFormat.toUpperCase()} encoding.`}{" "}
+                Flattens alpha onto solid white when exporting transparent PNG/WebP to JPG/BMP.
               </p>
             </div>
           </>

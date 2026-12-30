@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  Crop,
   FileAudio,
   Film,
   FolderOpen,
@@ -24,13 +25,21 @@ import {
   fmtTime,
   parseTime,
 } from "../utils/media";
+import { buildVideoScaleFilter } from "../utils/wasmBridge";
+import {
+  computePixelCropRect,
+  DEFAULT_TRANSFORM_CONFIG,
+} from "../utils/transformPlanner";
 import { CoverImageCard } from "./CoverImageCard";
 import { MissingSourceNotice } from "./MissingSourceNotice";
 import { OutputNameBar } from "./OutputNameBar";
 import { RecentFilesStrip } from "./RecentFilesStrip";
+import { TransformToolCard } from "./TransformToolCard";
 
 interface ToolsViewProps {
   state: ToolsScreenState;
+  previewUrl?: string | null;
+  ffmpegPath?: string | null;
   onChange: (patch: Partial<ToolsScreenState>) => void;
   onBrowseVideo: () => void;
   onPickCoverImage: () => void;
@@ -72,6 +81,8 @@ function estimateCompressSizeLabel(state: ToolsScreenState): string {
 
 export const ToolsView: React.FC<ToolsViewProps> = ({
   state,
+  previewUrl,
+  ffmpegPath,
   onChange,
   onBrowseVideo,
   onPickCoverImage,
@@ -100,6 +111,11 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
     audioExtractFormat,
   } = state;
   const videoHeight = video ? (firstStream(video, "video")?.height ?? 0) : 0;
+  const scaleInfo = buildVideoScaleFilter(
+    videoHeight || undefined,
+    maxHeight,
+    allowUpscale,
+  );
   const origSizeMb = video && video.sizeBytes > 0 ? video.sizeBytes / (1024 * 1024) : 0;
   const targetLargerThanInput =
     compressPreset === "target" && origSizeMb > 0 && targetSizeMb >= origSizeMb;
@@ -134,7 +150,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           </div>
           <div className="space-y-1">
             <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
-              Drop a video here for Quick Tools
+              Drop a video here for Video Utility
             </h2>
             <p className="text-[13px] text-[var(--text-secondary)]">
               Compress with Target MB presets, create crisp GIFs, or extract / remove audio cleanly.
@@ -142,12 +158,14 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           </div>
           <span className="h-9 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[13px] font-medium inline-flex items-center gap-2 shadow-xs">
             <Upload className="w-4 h-4" />
-            {isLiveTauri ? "Choose Media File…" : "Load Sample Video"}
+            Choose Media File…
           </span>
         </button>
 
 
-        <RecentFilesStrip recent={recentFiles} onOpenRecent={onOpenRecent} />
+        {isLiveTauri && recentFiles && recentFiles.length > 0 && onOpenRecent && (
+          <RecentFilesStrip recent={recentFiles} onOpenRecent={onOpenRecent} />
+        )}
       </div>
     );
   }
@@ -164,10 +182,18 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           ? `${video.stem}_clip`
           : nextMode === "cover"
             ? `${video.stem}_thumbnail`
-            : audioAction === "remove"
-              ? `${video.stem}_muted`
-              : `${video.stem}_audio`;
-    onChange({ subMode: nextMode, outputStem: stem });
+            : nextMode === "transform"
+              ? `${video.stem}_cropped`
+              : audioAction === "remove"
+                ? `${video.stem}_muted`
+                : `${video.stem}_audio`;
+    onChange({
+      subMode: nextMode,
+      outputStem: stem,
+      ...(nextMode === "transform" && !state.transform
+        ? { transform: { ...DEFAULT_TRANSFORM_CONFIG } }
+        : {}),
+    });
   };
 
   return (
@@ -220,6 +246,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
         {(
           [
             { id: "compress", label: "Compress Video", sub: "Presets or Target MB", icon: Gauge },
+            { id: "transform", label: "Rotate & Crop", sub: "Flip, aspect & reframe", icon: Crop },
             { id: "gif", label: "Export GIF", sub: "Palette optimized", icon: Image },
             { id: "audio", label: "Extract / Mute Audio", sub: "MP3, M4A, or mute", icon: Music2 },
             { id: "cover", label: "Add Thumbnail", sub: "Cover or intro frame", icon: Image },
@@ -382,9 +409,9 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                   <span>Force resize / upscale smaller videos to {maxHeight === 2160 ? "4K" : `${maxHeight}p`}</span>
                 </label>
               )}
-              {maxHeight > 0 && videoHeight > 0 && videoHeight <= maxHeight && !allowUpscale && (
+              {maxHeight > 0 && (
                 <div className="text-[11px] text-[var(--text-muted)] leading-snug">
-                  Input is {videoHeight}p — {maxHeight === 2160 ? "4K" : `${maxHeight}p`} cap keeps original height unless Force resize is enabled.
+                  {scaleInfo.description}
                 </div>
               )}
             </div>
@@ -636,6 +663,23 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           )}
         </div>
       )}
+
+      {subMode === "transform" && (
+        !hasVideo ? (
+          <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-4 text-[12.5px] text-[var(--warning)]">
+            Rotate &amp; Crop requires a video track.
+          </div>
+        ) : (
+          <TransformToolCard
+            video={video}
+            previewUrl={previewUrl}
+            ffmpegPath={ffmpegPath}
+            value={state.transform ?? DEFAULT_TRANSFORM_CONFIG}
+            busy={busy}
+            onChange={(transform) => onChange({ transform })}
+          />
+        )
+      )}
     </div>
   );
 };
@@ -657,6 +701,7 @@ interface ToolsInspectorProps {
 
 export function getToolsOutputExt(state: ToolsScreenState): string {
   if (state.subMode === "compress") return state.compressFormat;
+  if (state.subMode === "transform") return state.transform?.format ?? "mp4";
   if (state.subMode === "gif") return "gif";
   if (state.subMode === "cover") {
     const ext = (state.video?.ext || "mp4").toLowerCase();
@@ -680,7 +725,7 @@ export const ToolsInspector: React.FC<ToolsInspectorProps> = ({
   if (!video) {
     return (
       <div className="rounded-xl bg-[var(--bg-surface-elevated)]/40 border border-[var(--border-hairline)] p-4 text-center text-[12px] text-[var(--text-muted)]">
-        Load a file in Tools to configure Compress, GIF, or Audio export.
+        Load a file in Video Utility to configure Compress, Crop, GIF, or Audio export.
       </div>
     );
   }
@@ -704,9 +749,27 @@ export const ToolsInspector: React.FC<ToolsInspectorProps> = ({
                 ? "Animated GIF"
                 : subMode === "cover"
                   ? "Add Thumbnail"
-                  : `Compress (${state.compressPreset})`}
+                  : subMode === "transform"
+                    ? "Rotate & Crop"
+                    : `Compress (${state.compressPreset})`}
           </span>
         </div>
+        {subMode === "transform" && (
+          <div className="flex justify-between">
+            <span className="text-[var(--text-secondary)]">Output size</span>
+            <span className="font-mono tabular-nums font-medium text-[var(--accent)]">
+              {(() => {
+                const vs = firstStream(video, "video");
+                const rect = computePixelCropRect(
+                  vs?.width ?? 1920,
+                  vs?.height ?? 1080,
+                  state.transform ?? DEFAULT_TRANSFORM_CONFIG,
+                );
+                return `${rect.width} × ${rect.height}`;
+              })()}
+            </span>
+          </div>
+        )}
         {subMode === "compress" && (
           <div className="flex justify-between">
             <span className="text-[var(--text-secondary)]">Estimated size</span>

@@ -113,7 +113,7 @@ export const JoinView: React.FC<JoinStageProps> = ({
   const totalDuration = clips.reduce((acc, c) => acc + (c.duration ?? 0), 0);
 
   const handlePrimaryAdd = () => {
-    if (isLiveTauri && onBrowseClips) {
+    if (onBrowseClips) {
       onBrowseClips();
     } else {
       onSwitchPreset(presetMode);
@@ -144,44 +144,15 @@ export const JoinView: React.FC<JoinStageProps> = ({
         </button>
 
         <div className="flex items-center gap-1.5">
-          {isLiveTauri ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handlePrimaryAdd}
-              className="h-7 px-2.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-[11.5px] font-medium flex items-center gap-1.5 ui-transition cursor-pointer disabled:cursor-not-allowed"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Add Clips…
-            </button>
-          ) : (
-            <div className="inline-flex p-0.5 rounded-lg bg-[var(--bg-input)] border border-[var(--border-hairline)]">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onSwitchPreset("matching")}
-                className={`px-2 py-1 rounded-md text-[11px] font-medium ui-transition cursor-pointer disabled:opacity-50 ${
-                  presetMode === "matching" && clips.length >= 2
-                    ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                Matching
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onSwitchPreset("mismatched")}
-                className={`px-2 py-1 rounded-md text-[11px] font-medium ui-transition cursor-pointer disabled:opacity-50 ${
-                  presetMode === "mismatched" && clips.length >= 2
-                    ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                Mismatched
-              </button>
-            </div>
-          )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handlePrimaryAdd}
+            className="h-7 px-2.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-[11.5px] font-medium flex items-center gap-1.5 ui-transition cursor-pointer disabled:cursor-not-allowed"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add Clips…
+          </button>
           {clips.length > 0 && (
             <button
               type="button"
@@ -205,9 +176,7 @@ export const JoinView: React.FC<JoinStageProps> = ({
                 Add at least two clips to join
               </p>
               <p className="text-[12px] text-[var(--text-muted)] mt-0.5">
-                {isLiveTauri
-                  ? "Matching streams concat losslessly; mismatched clips offer automatic re-encoding."
-                  : "Use Matching or Mismatched above to preview both Join workflows."}
+                Matching streams concat losslessly; mismatched clips offer automatic re-encoding.
               </p>
             </div>
             <button
@@ -216,7 +185,7 @@ export const JoinView: React.FC<JoinStageProps> = ({
               className="h-8 px-3.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
-              {isLiveTauri ? "Choose Video Clips…" : "Load Sample Clips"}
+              Choose Video Clips…
             </button>
             {isLiveTauri && recentFiles && recentFiles.length > 0 && onOpenRecent && (
               <RecentFilesStrip recent={recentFiles} onOpenRecent={onOpenRecent} />

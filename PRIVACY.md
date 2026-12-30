@@ -8,7 +8,7 @@ PureCut is designed with a local-first architecture. Your media files and docume
 ---
 
 ## 1. Local On-Device Processing
-- All video trimming, converting, remuxing, joining, compression, thumbnail creation, and metadata inspection/removal happen **100% locally** on your device using FFmpeg and ExifTool.
+- All video trimming, converting, remuxing, joining, rotating/cropping, compression, thumbnail creation, image editing (crop & resize, polygon cutout, perspective straighten, passport/ID, print sheets, batch processing), and metadata inspection/removal happen **100% locally** on your device using FFmpeg, ExifTool, and local browser/WebView workers.
 - PureCut **never uploads, transmits, or shares** your videos, audio, images, PDFs, documents, or filenames to any developer server or third-party cloud service.
 
 ## 2. No Telemetry, Analytics, Advertising, or Accounts

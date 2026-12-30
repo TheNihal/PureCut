@@ -2,6 +2,7 @@ import React from "react";
 import {
   AlertCircle,
   CheckCircle2,
+  Download,
   Edit3,
   FolderOpen,
   ListPlus,
@@ -32,6 +33,8 @@ interface InspectorPanelProps {
   onQueueAdd?: () => void;
   queueAddDisabled?: boolean;
   queueAddTooltip?: string;
+  onDownloadBatchZip?: () => void;
+  batchZipCount?: number;
   children: React.ReactNode;
 }
 
@@ -54,6 +57,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onQueueAdd,
   queueAddDisabled = false,
   queueAddTooltip,
+  onDownloadBatchZip,
+  batchZipCount = 0,
   children,
 }) => {
   if (!open) return null;
@@ -163,7 +168,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
             <div
               className={`grid gap-1.5 ${
-                job.outputCount && job.outputCount > 1 ? "grid-cols-1" : "grid-cols-2"
+                onDownloadBatchZip && batchZipCount >= 2
+                  ? "grid-cols-2"
+                  : job.outputCount && job.outputCount > 1
+                    ? "grid-cols-1"
+                    : "grid-cols-2"
               }`}
             >
               {!(job.outputCount && job.outputCount > 1) && (
@@ -174,6 +183,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 >
                   <Edit3 className="w-3 h-3" />
                   Rename
+                </button>
+              )}
+              {onDownloadBatchZip && batchZipCount >= 2 && (
+                <button
+                  type="button"
+                  onClick={onDownloadBatchZip}
+                  className="h-7 px-2 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-semibold flex items-center justify-center gap-1 ui-transition cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  Download ZIP
                 </button>
               )}
               <button
@@ -282,6 +301,8 @@ interface SlimBottomBarProps {
   onQueueAdd?: () => void;
   queueAddDisabled?: boolean;
   queueAddTooltip?: string;
+  onDownloadBatchZip?: () => void;
+  batchZipCount?: number;
 }
 
 export const SlimBottomBar: React.FC<SlimBottomBarProps> = ({
@@ -301,6 +322,8 @@ export const SlimBottomBar: React.FC<SlimBottomBarProps> = ({
   onQueueAdd,
   queueAddDisabled = false,
   queueAddTooltip,
+  onDownloadBatchZip,
+  batchZipCount = 0,
 }) => {
   const primaryDisabled =
     exportDisabled || (!allowExportWhileRunning && job.state === "running");
@@ -358,6 +381,16 @@ export const SlimBottomBar: React.FC<SlimBottomBarProps> = ({
               >
                 <Edit3 className="w-3 h-3" />
                 Rename
+              </button>
+            )}
+            {onDownloadBatchZip && batchZipCount >= 2 && (
+              <button
+                type="button"
+                onClick={onDownloadBatchZip}
+                className="h-6 px-2 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <Download className="w-3 h-3" />
+                Download ZIP
               </button>
             )}
             <button

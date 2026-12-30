@@ -641,7 +641,160 @@ fn pick_encoder<'a>(encoders: &HashSet<String>, names: &[&'a str]) -> &'a str {
     names[names.len() - 1]
 }
 
-pub fn codec_args(ext: &str, encoders: &HashSet<String>) -> Vec<String> {
+static VERIFIED_HW_ENCODER: std::sync::OnceLock<
+    std::sync::Mutex<Option<(String, Option<&'static str>)>>,
+> = std::sync::OnceLock::new();
+
+/// Probes `h264_nvenc`, `h264_qsv`, and `h264_amf` once per session using a tiny
+/// null-frame encode so `"auto"` mode picks the GPU encoder that actually works
+/// on Intel, AMD, or NVIDIA PCs (or falls back straight to CPU `libx264`).
+pub fn get_or_probe_working_hw_encoder(ffmpeg_exe: &Path) -> Option<&'static str> {
+    let key = ffmpeg_exe.to_string_lossy().into_owned();
+    let cache = VERIFIED_HW_ENCODER.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_key, cached_val)) = guard.as_ref() {
+            if cached_key == &key {
+                return *cached_val;
+            }
+        }
+    }
+
+    let mut found: Option<&'static str> = None;
+    for candidate in ["h264_nvenc", "h264_qsv", "h264_amf"] {
+        let pix_fmt = if candidate == "h264_qsv" {
+            "nv12"
+        } else {
+            "yuv420p"
+        };
+        let ok = run_hidden(
+            ffmpeg_exe,
+            &[
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "nullsrc=s=128x128:d=0.1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                candidate,
+                "-pix_fmt",
+                pix_fmt,
+                "-f",
+                "null",
+                "-",
+            ],
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+        if ok {
+            found = Some(candidate);
+            break;
+        }
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, found));
+    }
+    found
+}
+
+/// Resolves the preferred H.264 video encoder respecting `hw_accel_mode`
+/// (`"auto" | "nvenc" | "qsv" | "amf" | "cpu"`), falling back to CPU when unavailable.
+pub fn resolve_h264_encoder(encoders: &HashSet<String>, hw_accel_mode: &str) -> (&'static str, bool) {
+    let mode = hw_accel_mode.trim().to_ascii_lowercase();
+    if mode == "auto" {
+        if let Some(cache) = VERIFIED_HW_ENCODER.get() {
+            if let Ok(guard) = cache.lock() {
+                if let Some((_k, verified)) = guard.as_ref() {
+                    if let Some(enc) = verified {
+                        if encoders.contains(*enc) {
+                            return (*enc, true);
+                        }
+                    } else {
+                        return (
+                            pick_encoder(encoders, &["libx264", "libopenh264", "h264_mf", "mpeg4"]),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let candidates: &[(&str, bool)] = match mode.as_str() {
+        "nvenc" => &[("h264_nvenc", true)],
+        "qsv" => &[("h264_qsv", true)],
+        "amf" => &[("h264_amf", true)],
+        "cpu" => &[],
+        _ => &[("h264_nvenc", true), ("h264_qsv", true), ("h264_amf", true)],
+    };
+    for &(enc, is_hw) in candidates {
+        if encoders.contains(enc) {
+            return (enc, is_hw);
+        }
+    }
+    (
+        pick_encoder(encoders, &["libx264", "libopenh264", "h264_mf", "mpeg4"]),
+        false,
+    )
+}
+
+/// Returns FFmpeg encoder quality arguments tuned for the selected backend.
+pub fn hw_encoder_args(encoder: &str, crf: u32) -> Vec<String> {
+    let q = crf.clamp(14, 38).to_string();
+    match encoder {
+        "h264_nvenc" => vec![
+            "-c:v".into(),
+            "h264_nvenc".into(),
+            "-preset".into(),
+            "p4".into(),
+            "-rc".into(),
+            "vbr".into(),
+            "-cq".into(),
+            q,
+            "-b:v".into(),
+            "0".into(),
+        ],
+        "h264_qsv" => vec![
+            "-c:v".into(),
+            "h264_qsv".into(),
+            "-preset".into(),
+            "medium".into(),
+            "-global_quality".into(),
+            q,
+        ],
+        "h264_amf" => vec![
+            "-c:v".into(),
+            "h264_amf".into(),
+            "-quality".into(),
+            "balanced".into(),
+            "-rc".into(),
+            "cqp".into(),
+            "-qp_i".into(),
+            q.clone(),
+            "-qp_p".into(),
+            q,
+        ],
+        "libx264" => vec![
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "veryfast".into(),
+            "-crf".into(),
+            q,
+        ],
+        other => vec!["-c:v".into(), other.into()],
+    }
+}
+
+pub fn codec_args_with_hw(
+    ext: &str,
+    encoders: &HashSet<String>,
+    hw_accel_mode: &str,
+) -> Vec<String> {
     if ext == "mp3" {
         let a = pick_encoder(encoders, &["libmp3lame", "mp3_mf"]);
         return vec!["-c:a".into(), a.into(), "-b:a".into(), "192k".into()];
@@ -664,16 +817,17 @@ pub fn codec_args(ext: &str, encoders: &HashSet<String>) -> Vec<String> {
         ];
     }
 
-    let v = pick_encoder(encoders, &["libx264", "libopenh264", "h264_mf", "mpeg4"]);
-    let mut args = vec!["-c:v".into(), v.into()];
-    match v {
-        "libx264" => args.extend(["-crf".into(), "18".into(), "-preset".into(), "medium".into()]),
-        "mpeg4" => args.extend(["-q:v".into(), "3".into()]),
-        _ => args.extend(["-b:v".into(), "8M".into()]),
+    let (v, _is_hw) = resolve_h264_encoder(encoders, hw_accel_mode);
+    let mut args = hw_encoder_args(v, 18);
+    if v == "mpeg4" {
+        args.extend(["-q:v".into(), "3".into()]);
+    } else if !matches!(v, "h264_nvenc" | "h264_qsv" | "h264_amf" | "libx264") {
+        args.extend(["-b:v".into(), "8M".into()]);
     }
+    let pix_fmt = if v == "h264_qsv" { "nv12" } else { "yuv420p" };
     args.extend([
         "-pix_fmt".into(),
-        "yuv420p".into(),
+        pix_fmt.into(),
         "-c:a".into(),
         "aac".into(),
         "-b:a".into(),
@@ -685,10 +839,18 @@ pub fn codec_args(ext: &str, encoders: &HashSet<String>) -> Vec<String> {
     args
 }
 
-pub fn encode_args(ext: &str, encoders: &HashSet<String>) -> Vec<String> {
+pub fn codec_args(ext: &str, encoders: &HashSet<String>) -> Vec<String> {
+    codec_args_with_hw(ext, encoders, &load_settings().hw_accel_mode)
+}
+
+pub fn encode_args_with_hw(
+    ext: &str,
+    encoders: &HashSet<String>,
+    hw_accel_mode: &str,
+) -> Vec<String> {
     if ext == "mp3" {
         let mut args = vec!["-map".into(), "0:a:0".into()];
-        args.extend(codec_args(ext, encoders));
+        args.extend(codec_args_with_hw(ext, encoders, hw_accel_mode));
         return args;
     }
     let mut args: Vec<String> = [
@@ -704,8 +866,12 @@ pub fn encode_args(ext: &str, encoders: &HashSet<String>) -> Vec<String> {
     .into_iter()
     .map(str::to_string)
     .collect();
-    args.extend(codec_args(ext, encoders));
+    args.extend(codec_args_with_hw(ext, encoders, hw_accel_mode));
     args
+}
+
+pub fn encode_args(ext: &str, encoders: &HashSet<String>) -> Vec<String> {
+    encode_args_with_hw(ext, encoders, &load_settings().hw_accel_mode)
 }
 
 pub fn concat_list_text(paths: &[String]) -> String {
@@ -790,6 +956,58 @@ pub fn extract_thumbnail_data_url(
     } else {
         None
     }
+}
+
+/// Extracts a crisp JPEG preview frame as a data URL (clamped 160..=1280px wide)
+/// for interactive previews such as Video Utility → Rotate & Crop.
+pub fn extract_preview_frame_data_url(
+    ffmpeg_exe: &Path,
+    media_path: &str,
+    timestamp: f64,
+    max_width: u32,
+) -> Result<String, String> {
+    if !timestamp.is_finite() {
+        return Err("Invalid preview timestamp.".to_string());
+    }
+    let path = Path::new(media_path);
+    if !path.is_absolute() || !path.is_file() {
+        return Err("Video file could not be found.".to_string());
+    }
+    let safe_w = max_width.clamp(160, 1280);
+    let t_str = format!("{:.3}", timestamp.max(0.0));
+    let scale_filter = format!("scale='min({safe_w},iw)':-2");
+    let res = run_hidden(
+        ffmpeg_exe,
+        &[
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-ss",
+            &t_str,
+            "-i",
+            media_path,
+            "-frames:v",
+            "1",
+            "-vf",
+            &scale_filter,
+            "-q:v",
+            "3",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ],
+    )
+    .map_err(|e| format!("Failed to extract preview frame: {e}"))?;
+    if !res.status.success() || res.stdout.is_empty() {
+        if timestamp > 0.05 {
+            return extract_preview_frame_data_url(ffmpeg_exe, media_path, 0.0, max_width);
+        }
+        return Err("Could not decode a preview frame from this video.".to_string());
+    }
+    Ok(format!("data:image/jpeg;base64,{}", base64_encode(&res.stdout)))
 }
 
 pub fn resolve_target_folder(first_input_path: &str, output_dir: &str) -> Result<PathBuf, String> {
@@ -1363,7 +1581,7 @@ mod tests {
         let out_mp4 = dir.join("Bangla — পাঠ ১'s clip_converted.mp4");
         let enc_set: HashSet<String> = info.encoders.iter().cloned().collect();
         let mut args = vec!["-y".to_string(), "-i".to_string(), odd_webm.to_string_lossy().into_owned()];
-        args.extend(encode_args("mp4", &enc_set));
+        args.extend(encode_args_with_hw("mp4", &enc_set, "cpu"));
         args.push(out_mp4.to_string_lossy().into_owned());
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let conv = run_hidden(&real_ff, &arg_refs).unwrap();
@@ -1393,6 +1611,13 @@ mod tests {
         let probed_silent = probe_media(&fp, &silent_mkv).unwrap();
         assert!(!copy_problems(&probed_silent, "mp3").is_empty());
         assert!(copy_problems(&probed_silent, "mkv").is_empty());
+
+        // 5. Preview frame extraction rejects bad inputs and decodes valid JPEG data URL
+        assert!(extract_preview_frame_data_url(&real_ff, &silent_mkv.to_string_lossy(), f64::NAN, 960).is_err());
+        assert!(extract_preview_frame_data_url(&real_ff, "relative.mkv", 0.0, 960).is_err());
+        let data_url = extract_preview_frame_data_url(&real_ff, silent_mkv.to_str().unwrap(), 0.2, 640).unwrap();
+        assert!(data_url.starts_with("data:image/jpeg;base64,"));
+        assert!(data_url.len() > 200);
 
         let _ = fs::remove_dir_all(&dir);
     }
